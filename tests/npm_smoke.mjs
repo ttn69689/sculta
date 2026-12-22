@@ -181,7 +181,10 @@ section(flange, 0.0)
   assert.throws(() => s.exportSceneBytes("blend"), (error) => {
     const [message, supported] = error.message.split("(supported: ");
     assert.match(message, /unsupported scene export extension '\.blend'/);
-    assert.equal(supported, ".glb, .obj, .stl, .3mf, .step, .stp, .png, .svg). Closest supported format is .glb.");
+    assert.equal(
+      supported,
+      ".glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .step, .stp, .png, .svg). Closest supported format is .glb."
+    );
     return true;
   });
   assert.ok(s.tx("rollback", "v1").includes("parts=1"));
@@ -248,6 +251,41 @@ section(flange, 0.0)
   const edgeObs = await evalEdgePipe(flangeCode, { wasm: wasmModule, strict: true });
   assert.equal(edgeObs.ok, true);
   assert.ok(edgeObs.text.includes("WT=ok") && edgeObs.text.includes("NM=0"), edgeObs.text);
+
+  // Unsigned wasm32 pointers (> 2 GiB return as negative i32 in JS) must be decoded with >>> 0 (#816).
+  {
+    const { ScultaEngine } = await import("../lib/edge.mjs");
+    const highPtr = 0x8000_0010 | 0; // -2147483632 signed, 2147483664 unsigned
+    let deallocPtr = null;
+    const fakeInstance = {
+      exports: {
+        memory: new WebAssembly.Memory({ initial: 1 }),
+        sculta_boolean_nudge_policy_version: () => 2,
+        sculta_session_new: () => 1,
+        sculta_alloc: () => highPtr,
+        sculta_dealloc: (p) => { deallocPtr = p; },
+        sculta_result_ptr: () => highPtr,
+        sculta_result_len: () => 0,
+        sculta_result_is_err: () => 0,
+      },
+    };
+    const fakeEngine = new ScultaEngine(fakeInstance);
+    let seenPtr = null;
+    fakeEngine._withBytes(new Uint8Array(0), (p) => { seenPtr = p; });
+    assert.equal(seenPtr, 0x8000_0010, "_withBytes must pass unsigned ptr > 2 GiB");
+    assert.equal(deallocPtr, 0x8000_0010, "_withBytes must dealloc unsigned ptr > 2 GiB");
+    // With signed i32, V8 reports "Start offset -2147483632 ..."; with >>> 0 it sees unsigned +2147483664.
+    assert.throws(
+      () => fakeEngine._readResultBytes(),
+      (err) => err instanceof RangeError && !err.message.includes("-")
+    );
+    fakeInstance.exports.sculta_result_ptr = () => 0;
+    fakeInstance.exports.sculta_result_len = () => (0x8000_0004 | 0);
+    assert.throws(
+      () => fakeEngine._readResultBytes(),
+      (err) => err instanceof RangeError && err.message.includes("2147483652") && !err.message.includes("-")
+    );
+  }
   const edgeGlb = await exportEdgeMesh(flangeCode, "glb", { wasm: wasmModule, strict: true });
   assert.ok(edgeGlb instanceof Uint8Array && edgeGlb.length > 500, "edge GLB non-empty");
   const edgePng = await renderEdgePng(flangeCode, 128, { wasm: wasmModule, strict: true });
@@ -1059,8 +1097,8 @@ section(flange, 0.0)
   const argResps = await runArgMcp(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs")]);
   const argTexts = argResps.slice(2, 6).map((r) => [r.result.isError, r.result.content[0].text]);
   assert.deepEqual(argTexts, [
-    [true, "ERR: export: unknown argument 'camera' (valid: part, path, paths, scene, size, view)"],
-    [true, "ERR: eval: unknown argument 'stirct' (valid: code, out, part, scene, size, strict, view)"],
+    [true, "ERR: export: unknown argument 'camera' (valid: mode, part, path, paths, scene, size, view)"],
+    [true, "ERR: eval: unknown argument 'stirct' (valid: code, mode, out, part, scene, size, strict, view)"],
     [true, "ERR: inspect: unknown argument 'lnit' (valid: lint, part, topic)"],
     [true, "ERR: tx: unknown argument 'name' (valid: action, tag)"],
   ]);

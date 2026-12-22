@@ -974,3 +974,208 @@ pub fn place_on_mesh(mesh: &mut PolyMesh, base: &PolyMesh, gap: f64) {
         mesh.translate(Vec3::new(0.0, 0.0, (bb_base.max.z + gap) - bb_m.min.z));
     }
 }
+
+/// Result of a stateless revolute (`swing_clearance`) or prismatic (`slide_clearance`) sweep.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweepClearanceReport {
+    /// Minimum surface clearance across all sampled poses (`< 0.0` indicates volumetric collision).
+    pub min_clearance: f64,
+    /// `true` if any sampled pose volumetrically penetrated the obstacle.
+    pub colliding: bool,
+    /// Angle (degrees) for `swing_clearance` or travel distance for `slide_clearance` at worst pose.
+    pub worst_param: f64,
+    /// Representative closest/hit point on the moving part at the worst pose.
+    pub hit_point: [f64; 3],
+    /// Total number of poses evaluated (including endpoints and tolerance extremes).
+    pub samples_tested: usize,
+}
+
+impl SweepClearanceReport {
+    /// Compact 1-line summary for observation logs.
+    #[must_use]
+    pub fn summary(&self, kind: &str, moving: &str, obstacle: &str, unit: &str) -> String {
+        if self.colliding {
+            format!(
+                "{kind}({moving}, {obstacle}): COLLIDING at {:.2}{unit} hit=[{:.3},{:.3},{:.3}] (samples={})",
+                self.worst_param,
+                self.hit_point[0],
+                self.hit_point[1],
+                self.hit_point[2],
+                self.samples_tested,
+            )
+        } else {
+            format!(
+                "{kind}({moving}, {obstacle}): CLEAR min_dist={:.4} at {:.2}{unit} (samples={})",
+                self.min_clearance, self.worst_param, self.samples_tested,
+            )
+        }
+    }
+}
+
+fn rotate_pt_about_axis(p: Vec3, origin: Vec3, axis_unit: Vec3, rad: f64) -> Vec3 {
+    let v = p - origin;
+    let (s, c) = rad.sin_cos();
+    let k_dot_v = axis_unit.dot(v);
+    let k_cross_v = axis_unit.cross(v);
+    origin + v * c + k_cross_v * s + axis_unit * (k_dot_v * (1.0 - c))
+}
+
+fn build_sweep_samples(max_val: f64, steps: usize, tol: f64) -> Vec<f64> {
+    let n = steps.clamp(2, 256);
+    let mut vals = Vec::with_capacity(n + 3);
+    for i in 0..=n {
+        vals.push(max_val * (i as f64) / (n as f64));
+    }
+    if tol.is_finite() && tol > 0.0 {
+        let sign = if max_val >= 0.0 { 1.0 } else { -1.0 };
+        vals.push(-sign * tol);
+        vals.push(max_val + sign * tol);
+    }
+    vals
+}
+
+/// Stateless revolute articulation clearance sweep around `(origin, axis)` from `0` to `deg`
+/// (always testing exact endpoints and optional `tol_deg` overtravel extremes).
+///
+/// # Errors
+/// Returns an error if `axis` is zero-length or parameters are non-finite.
+pub fn swing_clearance(
+    moving: &PolyMesh,
+    obstacle: &PolyMesh,
+    origin: Vec3,
+    axis: Vec3,
+    deg: f64,
+    steps: usize,
+    tol_deg: f64,
+) -> Result<SweepClearanceReport, String> {
+    if !deg.is_finite() || !tol_deg.is_finite() || tol_deg < 0.0 {
+        return Err("swing_clear: deg must be finite and tol >= 0".into());
+    }
+    if axis.len_sq() <= 1e-18 || !axis.x.is_finite() || !axis.y.is_finite() || !axis.z.is_finite() {
+        return Err("swing_clear: axis must be a non-zero finite vector".into());
+    }
+    let ax = axis.normalized();
+    let samples = build_sweep_samples(deg, steps, tol_deg);
+
+    let mut best_clear = f64::INFINITY;
+    let mut colliding = false;
+    let mut worst_param = 0.0;
+    let mut hit_point = [0.0f64; 3];
+    let mut posed = moving.clone();
+
+    for &ang in &samples {
+        let rad = ang.to_radians();
+        for (dst, &src) in posed.verts.iter_mut().zip(&moving.verts) {
+            *dst = rotate_pt_about_axis(src, origin, ax, rad);
+        }
+        let rep = clearance(&posed, obstacle);
+        if rep.intersecting {
+            return Ok(SweepClearanceReport {
+                min_clearance: -1e-6,
+                colliding: true,
+                worst_param: ang,
+                hit_point: rep.closest_a,
+                samples_tested: samples.len(),
+            });
+        }
+        let dist = if rep.flush_contact { 0.0 } else { rep.min_distance };
+        if dist < best_clear {
+            best_clear = dist;
+            worst_param = ang;
+            hit_point = rep.closest_a;
+            colliding = false;
+        }
+    }
+
+    Ok(SweepClearanceReport {
+        min_clearance: if best_clear.is_finite() { best_clear } else { 0.0 },
+        colliding,
+        worst_param,
+        hit_point,
+        samples_tested: samples.len(),
+    })
+}
+
+/// Stateless prismatic articulation clearance sweep translating `moving` along `dir` from `0` to
+/// `dist` (always testing exact endpoints and optional `tol_dist` overtravel extremes).
+///
+/// # Errors
+/// Returns an error if `dir` is zero-length or parameters are non-finite.
+pub fn slide_clearance(
+    moving: &PolyMesh,
+    obstacle: &PolyMesh,
+    dir: Vec3,
+    dist: f64,
+    steps: usize,
+    tol_dist: f64,
+) -> Result<SweepClearanceReport, String> {
+    if !dist.is_finite() || !tol_dist.is_finite() || tol_dist < 0.0 {
+        return Err("slide_clear: dist must be finite and tol >= 0".into());
+    }
+    if dir.len_sq() <= 1e-18 || !dir.x.is_finite() || !dir.y.is_finite() || !dir.z.is_finite() {
+        return Err("slide_clear: dir must be a non-zero finite vector".into());
+    }
+    let d_unit = dir.normalized();
+    let samples = build_sweep_samples(dist, steps, tol_dist);
+
+    let mut best_clear = f64::INFINITY;
+    let mut worst_param = 0.0;
+    let mut hit_point = [0.0f64; 3];
+    let mut posed = moving.clone();
+
+    for &t in &samples {
+        let delta = d_unit * t;
+        for (dst, &src) in posed.verts.iter_mut().zip(&moving.verts) {
+            *dst = src + delta;
+        }
+        let rep = clearance(&posed, obstacle);
+        if rep.intersecting {
+            return Ok(SweepClearanceReport {
+                min_clearance: -1e-6,
+                colliding: true,
+                worst_param: t,
+                hit_point: rep.closest_a,
+                samples_tested: samples.len(),
+            });
+        }
+        let d = if rep.flush_contact { 0.0 } else { rep.min_distance };
+        if d < best_clear {
+            best_clear = d;
+            worst_param = t;
+            hit_point = rep.closest_a;
+        }
+    }
+
+    Ok(SweepClearanceReport {
+        min_clearance: if best_clear.is_finite() { best_clear } else { 0.0 },
+        colliding: false,
+        worst_param,
+        hit_point,
+        samples_tested: samples.len(),
+    })
+}
+
+/// Check whether a list of named assembly parts forms a single connected contact graph
+/// (treating `FlushContact` and `Intersecting` part pairs as connected). Returns `(is_connected, component_count)`.
+#[must_use]
+pub fn is_assembly_connected(parts: &[(&str, &PolyMesh)], tol: Option<f64>) -> (bool, usize) {
+    let n = parts.len();
+    if n <= 1 {
+        return (true, n);
+    }
+    let mut parents: Vec<u32> = (0..n as u32).collect();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (kind, _) = classify_contact(parts[i].1, parts[j].1, 1e-3, tol);
+            if matches!(kind, ContactKind::FlushContact | ContactKind::Intersecting) {
+                crate::invariants::dsu_union(&mut parents, i as u32, j as u32);
+            }
+        }
+    }
+    let mut roots: Vec<u32> = (0..n as u32)
+        .map(|i| crate::invariants::dsu_find(&mut parents, i))
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    (roots.len() == 1, roots.len())
+}

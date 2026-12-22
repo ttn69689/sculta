@@ -40,6 +40,10 @@ function buildToolsSchema(specPipe) {
             type: "string",
             enum: ["quad", "front", "back", "right", "left", "top", "iso"],
           },
+          mode: {
+            type: "string",
+            enum: ["shaded", "section", "wire", "scale"],
+          },
         },
         required: ["code"],
       },
@@ -52,7 +56,7 @@ function buildToolsSchema(specPipe) {
         properties: {
           topic: {
             type: "string",
-            enum: ["deform", "curves", "uv", "normals", "remesh", "scene"],
+            enum: ["deform", "curves", "uv", "normals", "remesh", "scene", "stdlib"],
             description: "Spec topic.",
           },
           part: { type: "string" },
@@ -84,6 +88,7 @@ function buildToolsSchema(specPipe) {
           scene: { type: "boolean", description: "All parts." },
           size: { type: "integer", description: "PNG px." },
           view: { type: "string", description: "quad|front|back|right|left|top|iso" },
+          mode: { type: "string", enum: ["shaded", "section", "wire", "scale"] },
         },
       },
     },
@@ -287,24 +292,25 @@ function pngDimensions(bytes, fallback) {
   return [fallback, fallback];
 }
 
-async function exportSinglePath(session, p, { part, isScene, size, view }) {
+async function exportSinglePath(session, p, { part, isScene, size, view, mode = "shaded" }) {
   const parent = dirname(p);
   if (parent && parent !== ".") {
     await mkdir(parent, { recursive: true });
   }
   const ext = extname(p).replace(/^\./, "").toLowerCase();
+  const modeTag = mode === "shaded" ? "" : ` [${mode}]`;
   if (isScene) {
     const partsCount = Object.keys(session.inspect().parts ?? {}).length;
     if (ext === "png") {
       const t0 = performance.now();
       const deferMark = typeof session.canMarkRendered === "function" && session.canMarkRendered();
-      const bytes = session.exportViewPngBytes({ size, view, scene: true, markRendered: !deferMark });
+      const bytes = session.exportViewPngBytes({ size, view, mode, scene: true, markRendered: !deferMark });
       await writeFile(p, bytes);
       if (deferMark) session.markRendered();
       const [w, h] = pngDimensions(bytes, size);
       const ms = performance.now() - t0;
       return [
-        `OK rendered ${w}x${h} scene ${view} preview '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
+        `OK rendered ${w}x${h} scene ${view}${modeTag} preview '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
         bytes,
       ];
     }
@@ -331,12 +337,12 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
   const t0 = performance.now();
   if (ext === "png") {
     const deferMark = typeof session.canMarkRendered === "function" && session.canMarkRendered();
-    const bytes = session.exportViewPngBytes({ part, size, view, scene: false, markRendered: !deferMark });
+    const bytes = session.exportViewPngBytes({ part, size, view, mode, scene: false, markRendered: !deferMark });
     await writeFile(p, bytes);
     if (deferMark) session.markRendered();
     const [w, h] = pngDimensions(bytes, size);
     const ms = performance.now() - t0;
-    return [`OK rendered ${w}x${h} ${view} preview '${p}' [${ms.toFixed(2)}ms]`, bytes];
+    return [`OK rendered ${w}x${h} ${view}${modeTag} preview '${p}' [${ms.toFixed(2)}ms]`, bytes];
   }
   if (ext === "blend") {
     await writeBlendFromGlbBytes(session.exportBytes("glb", { part }), p);
@@ -391,6 +397,12 @@ async function preloadLocalAssets(session, code) {
 }
 
 const renderViews = new Set(["quad", "all", "front", "f", "back", "b", "right", "r", "left", "l", "top", "t", "iso", "hero"]);
+const renderModes = new Map([
+  ["shaded", "shaded"], ["default", "shaded"], ["studio", "shaded"],
+  ["section", "section"], ["cutaway", "section"], ["cross", "section"],
+  ["wire", "wire"], ["wireframe", "wire"], ["clay", "wire"],
+  ["scale", "scale"], ["ruler", "scale"], ["dim", "scale"], ["dimensioned", "scale"],
+]);
 
 function exportOptions(args, paths) {
   const part = optStr(args, "part") ?? "";
@@ -398,6 +410,11 @@ function exportOptions(args, paths) {
   if (paths.length && part && isScene) throw new Error("Choose 'part' or 'scene=true' for export, not both");
   const size = optArg(args, "size", "size") ?? 512;
   const view = optArg(args, "view", "string")?.trim() ?? "quad";
+  const modeRaw = (optArg(args, "mode", "string")?.trim() ?? "shaded").toLowerCase();
+  const mode = renderModes.get(modeRaw);
+  if (!mode) {
+    throw new Error(`unknown render mode '${modeRaw}' (expected shaded|section|wire|scale)`);
+  }
   if (paths.some((path) => extname(path).toLowerCase() === ".png")) {
     if (size < 0 || size > 0xffffffff) {
       throw new Error(`'size' must be a non-negative 32-bit integer, got ${size}`);
@@ -406,7 +423,7 @@ function exportOptions(args, paths) {
       throw new Error("'view' must name a preview angle: quad, front, back, right, left, top, or iso");
     }
   }
-  return { part, isScene, size, view };
+  return { part, isScene, size, view, mode };
 }
 
 /**
@@ -430,7 +447,7 @@ async function handleToolCall(engine, session, name, args) {
       }
       const outPaths = collectEvalOutPaths(args);
       for (const p of outPaths) assertInsideRoots(p, "output path");
-      const { part, isScene, size, view } = exportOptions(args, outPaths);
+      const { part, isScene, size, view, mode } = exportOptions(args, outPaths);
       const strict = optArg(args, "strict", "boolean") ?? true;
       await preloadLocalAssets(session, args.code);
       const obs = session.eval(args.code, { strict });
@@ -445,7 +462,7 @@ async function handleToolCall(engine, session, name, args) {
       const pngs = [];
       for (const p of outPaths) {
         try {
-          const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view });
+          const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view, mode });
           lines.push(msg);
           if (pngBytes) pngs.push(pngBytes);
         } catch (exportErr) {
@@ -488,12 +505,12 @@ async function handleToolCall(engine, session, name, args) {
     if (name === "export") {
       const paths = collectExportPaths(args);
       for (const p of paths) assertInsideRoots(p, "output path");
-      const { part, isScene, size, view } = exportOptions(args, paths);
+      const { part, isScene, size, view, mode } = exportOptions(args, paths);
       const lines = [];
       const pngs = [];
       for (const p of paths) {
         try {
-          const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view });
+          const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view, mode });
           lines.push(msg);
           if (pngBytes) pngs.push(pngBytes);
         } catch (err) {

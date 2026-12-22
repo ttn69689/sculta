@@ -228,6 +228,71 @@ impl Framebuffer {
         }
     }
 
+    fn raster_tri_hatched(
+        &mut self,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        base_color: [u8; 3],
+        hatch_color: [u8; 3],
+        vp: (i32, i32, i32, i32),
+    ) {
+        let order = raster_order(p0[2], p1[2], p2[2]);
+        let [p0, p1, p2] = order.map(|i| [p0, p1, p2][i]);
+        let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        let abs_area = area.abs();
+        if abs_area < 1e-4 {
+            return;
+        }
+        let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).max(vp.0);
+        let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).min(vp.2 - 1);
+        let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).max(vp.1);
+        let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).min(vp.3 - 1);
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        let sign = area.signum();
+        let inv_area_s = 1.0 / abs_area;
+        let e1_dx = (p2[1] - p0[1]) * sign;
+        let e1_dy = (p0[0] - p2[0]) * sign;
+        let e2_dx = (p0[1] - p1[1]) * sign;
+        let e2_dy = (p1[0] - p0[0]) * sign;
+        let dz_dw1 = (p1[2] - p0[2]) * inv_area_s;
+        let dz_dw2 = (p2[2] - p0[2]) * inv_area_s;
+        let dz_dx = e1_dx * dz_dw1 + e2_dx * dz_dw2;
+        let dz_dy = e1_dy * dz_dw1 + e2_dy * dz_dw2;
+        let px0 = x0 as f32 + 0.5;
+        let py0 = y0 as f32 + 0.5;
+        let w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
+        let w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
+        let mut z_row = p0[2] + w1_row * dz_dw1 + w2_row * dz_dw2;
+        let x0u = x0 as usize;
+        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
+            return;
+        };
+        for y in y0..=y1 {
+            if let Some((sx0, sx1)) = coverage.next_span(x0, x1) {
+                let row = y as usize * self.w;
+                let mut z = z_row + (sx0 - x0u) as f32 * dz_dx;
+                for x in sx0..=sx1 {
+                    let pi = row + x;
+                    if z < self.zbuf[pi] {
+                        self.zbuf[pi] = z;
+                        let col = if (x as i32 + y).rem_euclid(7) < 2 {
+                            hatch_color
+                        } else {
+                            base_color
+                        };
+                        let ci = pi * 3;
+                        self.rgb[ci..ci + 3].copy_from_slice(&col);
+                    }
+                    z += dz_dx;
+                }
+            }
+            z_row += dz_dy;
+        }
+    }
+
     fn raster_tri(
         &mut self,
         p0: [f32; 3],
@@ -738,28 +803,54 @@ impl Framebuffer {
         }
     }
 
+    fn glyph_3x5(ch: u8) -> [u8; 5] {
+        match ch.to_ascii_uppercase() {
+            b'-' => [0, 0, 0b111, 0, 0],
+            b'+' => [0, 0b010, 0b111, 0b010, 0],
+            b'.' => [0, 0, 0, 0, 0b010],
+            b':' => [0, 0b010, 0, 0b010, 0],
+            b'/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+            b'0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+            b'1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+            b'2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+            b'3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+            b'4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+            b'5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+            b'6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+            b'7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+            b'8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+            b'9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+            b'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+            b'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+            b'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+            b'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+            b'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+            b'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+            b'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+            b'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+            b'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+            b'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+            b'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+            b'M' => [0b101, 0b111, 0b101, 0b101, 0b101],
+            b'N' => [0b101, 0b111, 0b111, 0b101, 0b101],
+            b'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
+            b'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+            b'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+            b'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+            b'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+            b'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+            b'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+            b'W' => [0b101, 0b101, 0b101, 0b111, 0b101],
+            b'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+            b'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+            b'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+            _ => [0; 5],
+        }
+    }
+
     fn draw_label(&mut self, mut x: i32, y: i32, text: &str) {
         for ch in text.bytes() {
-            let glyph: [u8; 5] = match ch {
-                b'-' => [0, 0, 0b111, 0, 0],
-                b'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
-                b'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
-                b'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
-                b'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
-                b'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
-                b'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
-                b'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
-                b'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
-                b'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
-                b'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
-                b'N' => [0b101, 0b111, 0b111, 0b101, 0b101],
-                b'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
-                b'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
-                b'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
-                b'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
-                b'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
-                _ => [0; 5],
-            };
+            let glyph = Self::glyph_3x5(ch);
             for (row, &bits) in glyph.iter().enumerate() {
                 for col in 0..3 {
                     if (bits >> (2 - col)) & 1 != 0 {
@@ -772,6 +863,42 @@ impl Framebuffer {
                 }
             }
             x += 8;
+        }
+    }
+
+    fn draw_label_small(&mut self, mut x: i32, y: i32, text: &str, color: [u8; 3]) {
+        for ch in text.bytes() {
+            let glyph = Self::glyph_3x5(ch);
+            for (row, &bits) in glyph.iter().enumerate() {
+                for col in 0..3 {
+                    if (bits >> (2 - col)) & 1 != 0 {
+                        self.set_px(x + col, y + row as i32, color[0], color[1], color[2]);
+                    }
+                }
+            }
+            x += 4;
+        }
+    }
+
+    fn draw_hline(&mut self, x0: i32, x1: i32, y: i32, color: [u8; 3], vp: (i32, i32, i32, i32)) {
+        if y < vp.1 || y >= vp.3 {
+            return;
+        }
+        let a = x0.min(x1).max(vp.0);
+        let b = x0.max(x1).min(vp.2 - 1);
+        for x in a..=b {
+            self.set_px(x, y, color[0], color[1], color[2]);
+        }
+    }
+
+    fn draw_vline(&mut self, x: i32, y0: i32, y1: i32, color: [u8; 3], vp: (i32, i32, i32, i32)) {
+        if x < vp.0 || x >= vp.2 {
+            return;
+        }
+        let a = y0.min(y1).max(vp.1);
+        let b = y0.max(y1).min(vp.3 - 1);
+        for y in a..=b {
+            self.set_px(x, y, color[0], color[1], color[2]);
         }
     }
 }
@@ -1117,6 +1244,52 @@ mod look_at_camera_tests {
     }
 }
 
+/// Diagnostic render mode for headless studio PNG previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderMode {
+    /// Default studio-shaded exterior with PBR base colors, sharp feature edges, and SSAO.
+    #[default]
+    Shaded,
+    /// Mid-plane cutaway exposing internal walls, blind holes, and clearances with a hatched
+    /// cross-section cap.
+    Section,
+    /// Neutral clay shading with every mesh polygon edge overlaid in dark ink to inspect
+    /// tessellation density and bevel topology.
+    Wire,
+    /// Shaded view with orthographic axis ruler ticks, faint background grid, and a calibrated
+    /// scale bar + bounding-box dimension readout.
+    Scale,
+}
+
+impl RenderMode {
+    /// Parse a CLI/MCP render mode name (`shaded`, `section`, `wire`, `scale`).
+    ///
+    /// # Errors
+    /// Returns an error string on unrecognized names.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shaded" | "default" | "studio" => Ok(Self::Shaded),
+            "section" | "cutaway" | "cross" => Ok(Self::Section),
+            "wire" | "wireframe" | "clay" => Ok(Self::Wire),
+            "scale" | "ruler" | "dim" | "dimensioned" => Ok(Self::Scale),
+            other => Err(format!(
+                "unknown render mode '{other}' (expected shaded|section|wire|scale)"
+            )),
+        }
+    }
+
+    /// Canonical lowercase mode name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shaded => "shaded",
+            Self::Section => "section",
+            Self::Wire => "wire",
+            Self::Scale => "scale",
+        }
+    }
+}
+
 /// Named preview settings. Defaults preserve the labelled RGB studio view.
 #[derive(Clone, Copy, Default)]
 pub struct PreviewOptions {
@@ -1124,6 +1297,10 @@ pub struct PreviewOptions {
     pub transparent: bool,
     /// Omit view names and quad dividers, and centre each view.
     pub hide_labels: bool,
+    /// Visual diagnostic mode (`Shaded`, `Section`, `Wire`, or `Scale`).
+    pub mode: RenderMode,
+    /// Optional unit symbol (`"mm"`, `"m"`, `"in"`, ...) shown on `RenderMode::Scale` labels.
+    pub unit_label: Option<&'static str>,
 }
 
 fn render_views_to_png(
@@ -1164,6 +1341,7 @@ fn render_framebuffer(
         face_n: Vec3,
         corner_n: [Vec3; 3],
         is_smooth: bool,
+        is_section_cap: bool,
         /// Base colour at each corner, so vertex colours blend across the triangle.
         base: [[f32; 3]; 3],
         emissive: [f32; 3],
@@ -1185,8 +1363,11 @@ fn render_framebuffer(
         let n = mesh.face_normal(fi);
         face_normals.push(n);
         let material = mesh.materials.get(f.mat_id as usize);
+        let is_section_cap = options.mode == RenderMode::Section && f.has_tag("bisect_cap");
         let (base_rgb, emissive_rgb, mut alpha, double_sided) =
-            if let Some(mat) = material {
+            if options.mode == RenderMode::Wire {
+                ([0.84, 0.85, 0.87], [0.0, 0.0, 0.0], 1.0, false)
+            } else if let Some(mat) = material {
                 let raw_a = mat.color[3].clamp(0.0, 1.0);
                 let trans = mat.transmission.clamp(0.0, 1.0);
                 // Show transmissive glass/water as translucent in the software preview too.
@@ -1205,8 +1386,9 @@ fn render_framebuffer(
             } else {
                 ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
             };
-        let has_mat = material.is_some();
-        let has_colors = !f.colors.is_empty() && f.colors.len() == f.verts.len();
+        let has_mat = options.mode != RenderMode::Wire && material.is_some();
+        let has_colors =
+            options.mode != RenderMode::Wire && !f.colors.is_empty() && f.colors.len() == f.verts.len();
         if has_colors {
             let inv_n = 1.0 / (f.colors.len() as f32);
             let avg_a = f.colors.iter().map(|c| c[3].clamp(0.0, 1.0) * inv_n).sum::<f32>();
@@ -1259,6 +1441,7 @@ fn render_framebuffer(
                     face_n: n,
                     corner_n: [n0, n1, n2],
                     is_smooth,
+                    is_section_cap,
                     base: corners.map(corner_rgb),
                     emissive: emissive_rgb,
                     alpha,
@@ -1273,6 +1456,7 @@ fn render_framebuffer(
                     face_n: n,
                     corner_n: [n, n, n],
                     is_smooth: false,
+                    is_section_cap,
                     base: [base_rgb; 3],
                     emissive: emissive_rgb,
                     alpha,
@@ -1296,7 +1480,7 @@ fn render_framebuffer(
         while ej < edge_runs.len() && edge_runs[ej].0 == key {
             ej += 1;
         }
-        let is_sharp = if ej - ei != 2 {
+        let is_sharp = if options.mode == RenderMode::Wire || ej - ei != 2 {
             true
         } else {
             let n0 = face_normals[edge_runs[ei].1 as usize];
@@ -1320,7 +1504,20 @@ fn render_framebuffer(
             fb.alpha.resize(width * height, 0);
         }
 
+        struct OrthoScaleMetrics {
+            u_min: f64,
+            u_max: f64,
+            v_min: f64,
+            v_max: f64,
+            u_mid: f64,
+            v_mid: f64,
+            cx: f64,
+            cy: f64,
+            scale: f64,
+        }
+        let mesh_size = mesh.aabb().size();
         for (label, cam, vp) in views {
+            let mut ortho_metrics: Option<OrthoScaleMetrics> = None;
             let ssao_vp = if let Some(frame) = frame {
                 for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                     let [x, y, d] = frame.project(p);
@@ -1338,9 +1535,26 @@ fn render_framebuffer(
                 let d_span = (d_max - d_min).max(1e-4);
                 let inv_d_span = 1.0 / d_span;
                 let label_pad = if options.hide_labels { 0.0 } else { 22.0f64.min(vph * 0.12) };
-                let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
-                let cx = vp.0 as f64 + 0.5 * vpw;
-                let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
+                let (left_pad, bot_pad, fill_frac) = if options.mode == RenderMode::Scale {
+                    (22.0f64.min(vpw * 0.12), 18.0f64.min(vph * 0.10), 0.78)
+                } else {
+                    (0.0, 0.0, 0.86)
+                };
+                let scale = (fill_frac * (vpw - left_pad) / u_span)
+                    .min(fill_frac * (vph - label_pad - bot_pad) / v_span);
+                let cx = vp.0 as f64 + left_pad + 0.5 * (vpw - left_pad);
+                let cy = vp.1 as f64 + label_pad + 0.5 * (vph - label_pad - bot_pad);
+                ortho_metrics = Some(OrthoScaleMetrics {
+                    u_min,
+                    u_max,
+                    v_min,
+                    v_max,
+                    u_mid,
+                    v_mid,
+                    cx,
+                    cy,
+                    scale,
+                });
 
                 for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                     let sx = cx + (p.dot(cam.right) - u_mid) * scale;
@@ -1386,7 +1600,9 @@ fn render_framebuffer(
                 let p1 = proj_verts[t.verts[1]];
                 let p2 = proj_verts[t.verts[2]];
                 let flip = if back_facing { -1.0 } else { 1.0 };
-                if t.is_smooth {
+                if t.is_section_cap {
+                    fb.raster_tri_hatched(p0, p1, p2, [238, 146, 108], [72, 38, 30], *vp);
+                } else if t.is_smooth {
                     let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
                         let nv = nv * flip;
                         let ndotk = nv.dot(key_dir).max(0.0);
@@ -1411,7 +1627,7 @@ fn render_framebuffer(
                     );
                 } else {
                     let n = t.face_n * flip;
-                    let ndotk = n.dot(key_dir).abs();
+                    let ndotk = n.dot(key_dir).max(0.0);
                     let ndotf = n.dot(fill_dir).max(0.0);
                     let hemi = 0.5 + 0.5 * n.z;
                     let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
@@ -1445,8 +1661,13 @@ fn render_framebuffer(
             let infinity_depth = frame
                 .filter(|f| f.perspective)
                 .map(|f| f.buffer_depth(f64::INFINITY) as f32);
+            let edge_col = if options.mode == RenderMode::Wire {
+                [26, 34, 46]
+            } else {
+                [32, 42, 58]
+            };
             for &(a, b) in &feature_edges {
-                fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], infinity_depth, *vp);
+                fb.draw_line_z(proj_verts[a], proj_verts[b], edge_col, infinity_depth, *vp);
             }
 
             // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
@@ -1482,8 +1703,30 @@ fn render_framebuffer(
                 }
             }
 
+            if options.mode == RenderMode::Scale {
+                if let Some(m) = ortho_metrics {
+                    let is_iso = label.starts_with("ISO");
+                    draw_scale_overlay(
+                        &mut fb,
+                        *vp,
+                        (m.u_min, m.u_max, m.v_min, m.v_max),
+                        (m.u_mid, m.v_mid, m.cx, m.cy, m.scale),
+                        !is_iso,
+                        mesh_size,
+                        options.unit_label,
+                        is_iso || views.len() == 1,
+                    );
+                }
+            }
+
             if !options.hide_labels {
-                fb.draw_label(vp.0 + 8, vp.1 + 8, label);
+                let tag = match options.mode {
+                    RenderMode::Shaded => label.to_string(),
+                    RenderMode::Section => format!("{label}-SEC"),
+                    RenderMode::Wire => format!("{label}-WIRE"),
+                    RenderMode::Scale => format!("{label}-SCALE"),
+                };
+                fb.draw_label(vp.0 + 8, vp.1 + 8, &tag);
             }
         }
 
@@ -1593,7 +1836,7 @@ pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: &str) -> Result
     render_view_png_with_options(mesh, size, view, PreviewOptions::default())
 }
 
-/// Render a named PNG preview with explicit background and label settings.
+/// Render a named PNG preview with explicit background, label, and diagnostic mode settings.
 pub fn render_view_png_with_options(
     mesh: &PolyMesh,
     size: usize,
@@ -1602,40 +1845,63 @@ pub fn render_view_png_with_options(
 ) -> Result<Vec<u8>, String> {
     let size = size.clamp(128, 2048);
     let vp = (0, 0, size as i32, size as i32);
-    match view.to_ascii_lowercase().as_str() {
-        "quad" | "all" => render_quad(mesh, size, options),
+    let view_lc = view.to_ascii_lowercase();
+    let sectioned: Option<PolyMesh> = if options.mode == RenderMode::Section {
+        let bb = mesh.aabb();
+        if bb.is_valid() {
+            let c = bb.center();
+            let dir = match view_lc.as_str() {
+                "back" | "b" => Vec3::new(0.0, 1.0, 0.0),
+                "right" | "r" => Vec3::new(1.0, 0.0, 0.0),
+                "left" | "l" => Vec3::new(-1.0, 0.0, 0.0),
+                "top" | "t" => Vec3::new(0.0, 0.0, 1.0),
+                _ => Vec3::new(0.0, -1.0, 0.0),
+            };
+            let offset = c.dot(dir);
+            crate::remesh::bisect_mesh(mesh, dir, offset, false, 0)
+                .ok()
+                .filter(|m| !m.faces.is_empty() && !m.verts.is_empty())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let target = sectioned.as_ref().unwrap_or(mesh);
+    match view_lc.as_str() {
+        "quad" | "all" => render_quad(target, size, options),
         "front" | "f" => render_views_to_png(
-            mesh,
+            target,
             size,
             &[("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)],
             options,
         ),
         "back" | "b" => render_views_to_png(
-            mesh,
+            target,
             size,
             &[("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)],
             options,
         ),
         "right" | "r" => render_views_to_png(
-            mesh,
+            target,
             size,
             &[("RIGHT", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), vp)],
             options,
         ),
         "left" | "l" => render_views_to_png(
-            mesh,
+            target,
             size,
             &[("LEFT", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), vp)],
             options,
         ),
         "top" | "t" => render_views_to_png(
-            mesh,
+            target,
             size,
             &[("TOP", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), vp)],
             options,
         ),
         "iso" | "hero" => render_views_to_png(
-            mesh,
+            target,
             size,
             &[("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), vp)],
             options,
@@ -1643,6 +1909,168 @@ pub fn render_view_png_with_options(
         other => Err(format!(
             "unknown render view '{other}' (expected quad|front|back|right|left|top|iso)"
         )),
+    }
+}
+
+/// Render a named view with explicit [`PreviewOptions`] to a PNG file.
+pub fn render_view_png_file_with_options(
+    mesh: &PolyMesh,
+    path: &Path,
+    size: usize,
+    view: &str,
+    options: PreviewOptions,
+) -> Result<(), String> {
+    let bytes = render_view_png_with_options(mesh, size, view, options)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    w.write_all(&bytes).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
+fn nice_tick_step(target: f64) -> f64 {
+    if !target.is_finite() || target <= 0.0 {
+        return 1.0;
+    }
+    let exp = target.log10().floor();
+    let pow10 = 10.0_f64.powf(exp);
+    let frac = target / pow10;
+    let nice = if frac <= 1.5 {
+        1.0
+    } else if frac <= 3.5 {
+        2.0
+    } else if frac <= 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    nice * pow10
+}
+
+fn fmt_tick_num(v: f64) -> String {
+    let v = if v.abs() < 1e-9 { 0.0 } else { v };
+    if (v - v.round()).abs() < 1e-4 && v.abs() < 1e6 {
+        format!("{}", v.round() as i64)
+    } else if v.abs() >= 10.0 {
+        format!("{v:.1}")
+    } else if v.abs() >= 0.1 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.3}")
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "self-contained orthographic ruler/scale overlay taking viewport, projection bounds, and unit metadata"
+)]
+fn draw_scale_overlay(
+    fb: &mut Framebuffer,
+    vp: (i32, i32, i32, i32),
+    bounds: (f64, f64, f64, f64),
+    proj: (f64, f64, f64, f64, f64),
+    is_ortho: bool,
+    mesh_size: Vec3,
+    unit_label: Option<&str>,
+    show_size_banner: bool,
+) {
+    let (u_min, u_max, v_min, v_max) = bounds;
+    let (u_mid, v_mid, cx, cy, scale) = proj;
+    if !scale.is_finite() || scale <= 1e-9 {
+        return;
+    }
+    let ruler_col = [74, 88, 108];
+    let grid_col = [224, 230, 240];
+    let vpw = (vp.2 - vp.0) as f64;
+    let vph = (vp.3 - vp.1) as f64;
+    let step = nice_tick_step((u_max - u_min).max(v_max - v_min).max(1e-4) / 4.5);
+
+    if is_ortho && vpw >= 96.0 && vph >= 96.0 {
+        let axis_y = vp.3 - 14;
+        let axis_x = vp.0 + 18;
+        fb.draw_hline(axis_x, vp.2 - 6, axis_y, ruler_col, vp);
+        fb.draw_vline(axis_x, vp.1 + 22, axis_y, ruler_col, vp);
+
+        let u_start = (u_min / step).floor() as i64;
+        let u_end = (u_max / step).ceil() as i64;
+        let mut last_lbl_x = i32::MIN;
+        for k in u_start..=u_end {
+            let u = k as f64 * step;
+            let sx = (cx + (u - u_mid) * scale).round() as i32;
+            if sx <= axis_x + 2 || sx >= vp.2 - 6 {
+                continue;
+            }
+            // Faint background grid line behind rendered mesh pixels
+            for y in (vp.1 + 22)..axis_y {
+                let pi = y as usize * fb.w + sx as usize;
+                if fb.zbuf[pi] > 1.5 {
+                    fb.set_px(sx, y, grid_col[0], grid_col[1], grid_col[2]);
+                }
+            }
+            fb.draw_vline(sx, axis_y - 3, axis_y + 2, ruler_col, vp);
+            if sx.saturating_sub(last_lbl_x) >= 26 {
+                let lbl = fmt_tick_num(u);
+                let lw = (lbl.len() as i32) * 4;
+                if sx - lw / 2 > axis_x && sx + lw / 2 < vp.2 - 2 {
+                    fb.draw_label_small(sx - lw / 2, axis_y + 4, &lbl, ruler_col);
+                    last_lbl_x = sx;
+                }
+            }
+        }
+
+        let v_start = (v_min / step).floor() as i64;
+        let v_end = (v_max / step).ceil() as i64;
+        let mut last_lbl_y = i32::MAX;
+        for k in v_start..=v_end {
+            let v = k as f64 * step;
+            let sy = (cy - (v - v_mid) * scale).round() as i32;
+            if sy <= vp.1 + 24 || sy >= axis_y - 2 {
+                continue;
+            }
+            for x in (axis_x + 1)..(vp.2 - 6) {
+                let pi = sy as usize * fb.w + x as usize;
+                if fb.zbuf[pi] > 1.5 {
+                    fb.set_px(x, sy, grid_col[0], grid_col[1], grid_col[2]);
+                }
+            }
+            fb.draw_hline(axis_x - 2, axis_x + 3, sy, ruler_col, vp);
+            if last_lbl_y.saturating_sub(sy) >= 14 {
+                let lbl = fmt_tick_num(v);
+                fb.draw_label_small(vp.0 + 2, sy - 2, &lbl, ruler_col);
+                last_lbl_y = sy;
+            }
+        }
+    } else {
+        // Calibrated scale bar on ISO panel
+        let bar_world = nice_tick_step((vpw * 0.22) / scale);
+        let bar_px = (bar_world * scale).round() as i32;
+        if bar_px >= 12 && bar_px <= (vp.2 - vp.0) / 2 {
+            let bx1 = vp.2 - 10;
+            let bx0 = bx1 - bar_px;
+            let by = vp.3 - 10;
+            fb.draw_hline(bx0, bx1, by, ruler_col, vp);
+            fb.draw_hline(bx0, bx1, by - 1, ruler_col, vp);
+            fb.draw_vline(bx0, by - 4, by + 2, ruler_col, vp);
+            fb.draw_vline(bx1, by - 4, by + 2, ruler_col, vp);
+            let unit = unit_label.unwrap_or("");
+            let lbl = format!("{}{}", fmt_tick_num(bar_world), unit);
+            let lw = (lbl.len() as i32) * 4;
+            fb.draw_label_small(bx0 + (bar_px - lw) / 2, by - 9, &lbl, ruler_col);
+        }
+    }
+
+    if show_size_banner && mesh_size.x.is_finite() {
+        let unit = unit_label.unwrap_or("");
+        let banner = format!(
+            "{}X{}X{}{}",
+            fmt_tick_num(mesh_size.x),
+            fmt_tick_num(mesh_size.y),
+            fmt_tick_num(mesh_size.z),
+            unit
+        );
+        let bw = (banner.len() as i32) * 4;
+        if vp.2 - bw - 8 > vp.0 + 48 {
+            fb.draw_label_small(vp.2 - bw - 8, vp.1 + 10, &banner, ruler_col);
+        }
     }
 }
 
@@ -2493,6 +2921,43 @@ mod camera_tests {
         let png = render_quad_png_bytes(&plate, 256).unwrap();
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert!(png.len() > 1500, "quad png too small ({} bytes)", png.len());
+    }
+
+    #[test]
+    fn flat_shading_matches_smooth_key_light_falloff_on_away_faces() {
+        let mut flat = crate::primitives::make_sphere(1.0, 16, 8, 1);
+        flat.materials.push(crate::mesh::Material {
+            name: "w".into(),
+            color: [0.8, 0.8, 0.8, 1.0],
+            ..Default::default()
+        });
+        flat.smooth_angle_deg = Some(0.0);
+
+        let mut smooth = flat.clone();
+        smooth.smooth_angle_deg = Some(180.0);
+
+        let sample_px = |mesh: &PolyMesh, x: usize, y: usize| -> [u8; 3] {
+            render_view_png_bytes(mesh, 512, "front").expect("render sphere");
+            RENDER_POOL.with(|pool| {
+                let fb = pool.borrow();
+                let idx = (y * fb.w + x) * 3;
+                [fb.rgb[idx], fb.rgb[idx + 1], fb.rgb[idx + 2]]
+            })
+        };
+
+        // Lower-left facet faces away from key_dir; upper-right facet faces key_dir.
+        let flat_away = sample_px(&flat, 88, 382);
+        let smooth_away = sample_px(&smooth, 88, 382);
+        let flat_lit = sample_px(&flat, 340, 180);
+
+        assert!(
+            flat_away[0] < flat_lit[0] - 80,
+            "flat away pixel {flat_away:?} should be much darker than key-lit pixel {flat_lit:?}"
+        );
+        assert!(
+            flat_away[0].abs_diff(smooth_away[0]) <= 15,
+            "flat away pixel {flat_away:?} should match smooth away pixel {smooth_away:?} without .abs() brightening"
+        );
     }
 
 }

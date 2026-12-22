@@ -35,6 +35,12 @@ enum Tok {
     RBracket,
     Comma,
     Eq,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
     Pipe,
     Plus,
     Minus,
@@ -58,6 +64,12 @@ impl Tok {
             Tok::RBracket => "']'".into(),
             Tok::Comma => "','".into(),
             Tok::Eq => "'='".into(),
+            Tok::EqEq => "'=='".into(),
+            Tok::BangEq => "'!='".into(),
+            Tok::Lt => "'<'".into(),
+            Tok::Le => "'<='".into(),
+            Tok::Gt => "'>'".into(),
+            Tok::Ge => "'>='".into(),
             Tok::Pipe => "'|'".into(),
             Tok::Plus => "'+'".into(),
             Tok::Minus => "'-'".into(),
@@ -84,10 +96,17 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             i += 1;
             continue;
         }
-        if c == '\\' && i + 1 < chars.len() && chars[i + 1] == '\n' {
-            i += 2;
-            line += 1;
-            continue;
+        if c == '\\' {
+            if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                i += 2;
+                line += 1;
+                continue;
+            }
+            if i + 2 < chars.len() && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                i += 3;
+                line += 1;
+                continue;
+            }
         }
         if c == '#' {
             while i < chars.len() && chars[i] != '\n' {
@@ -148,8 +167,41 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 i += 1;
             }
             '=' => {
-                out.push((Tok::Eq, line));
-                i += 1;
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::EqEq, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Eq, line));
+                    i += 1;
+                }
+            }
+            '!' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::BangEq, line));
+                    i += 2;
+                } else {
+                    return Err(format!(
+                        "line {line}: unexpected character '!' (use '!=' for not-equal)"
+                    ));
+                }
+            }
+            '<' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::Le, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Lt, line));
+                    i += 1;
+                }
+            }
+            '>' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::Ge, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Gt, line));
+                    i += 1;
+                }
             }
             '|' => {
                 out.push((Tok::Pipe, line));
@@ -362,6 +414,12 @@ impl Val {
             _ => Err(format!("{ctx}: expected (x,y,z) or [(x,y,z), ...]")),
         }
     }
+    fn as_vec2(&self, ctx: &str) -> Result<(f64, f64), String> {
+        match self {
+            Val::List(p) if p.len() == 2 => Ok((p[0].as_num(ctx)?, p[1].as_num(ctx)?)),
+            _ => Err(format!("{ctx}: expected 2-tuple (x, y)")),
+        }
+    }
     fn as_vec2_list(&self, ctx: &str) -> Result<Vec<(f64, f64)>, String> {
         match self {
             Val::List(items) => {
@@ -377,6 +435,31 @@ impl Val {
                 Ok(out)
             }
             _ => Err(format!("{ctx}: expected list of (a, b) pairs")),
+        }
+    }
+    fn as_region_2d(&self, ctx: &str) -> Result<Vec<Vec<(f64, f64)>>, String> {
+        match self {
+            Val::List(items) if items.is_empty() => Ok(Vec::new()),
+            Val::List(items) => {
+                // Single loop: [(x0, y0), (x1, y1), ...]
+                if let Val::List(first) = &items[0] {
+                    if first.len() == 2
+                        && matches!(first[0], Val::Num(_))
+                        && matches!(first[1], Val::Num(_))
+                    {
+                        return Ok(vec![self.as_vec2_list(ctx)?]);
+                    }
+                }
+                // Multi-loop region: [[(x,y), ...], [(x,y), ...]]
+                let mut loops = Vec::with_capacity(items.len());
+                for it in items {
+                    loops.push(it.as_vec2_list(ctx)?);
+                }
+                Ok(loops)
+            }
+            _ => Err(format!(
+                "{ctx}: expected 2D loop [(x,y),...] or region [[(x,y),...], ...]"
+            )),
         }
     }
     fn as_mesh(&self, ctx: &str) -> Result<PolyMesh, String> {
@@ -625,7 +708,21 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "len" | "sum" => 1,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
-        "clearance" | "section" => 2,
+        "clearance" | "section" | "section_loops" | "section_area" => 2,
+        "swing_clear" => 7,
+        "slide_clear" => 6,
+        "grounded" => 3,
+        "connected" => 2,
+        "volume" | "size_x" | "size_y" | "size_z" => 1,
+        "rect2d" => 4,
+        "circle2d" => 2,
+        "ellipse2d" | "slot2d" | "regpoly2d" => 3,
+        "fillet2d" => 3,
+        "chamfer2d" => 2,
+        "offset2d" => 4,
+        "union2d" | "cut2d" | "intersect2d" => 2,
+        "smooth_add" | "sadd" | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" => 4,
+        "repair" => 4,
         "features" | "facts" => 1,
         "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" => 1,
         "undo" => 0,
@@ -662,6 +759,13 @@ fn max_call_positional(name: &str) -> Option<usize> {
 fn max_pipe_positional(op_name: &str) -> Option<usize> {
     Some(match op_name {
         "add" | "union" | "cut" | "sub" | "diff" | "intersect" => 1,
+        "smooth_add" | "sadd" | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" => 3,
+        "repair" => 3,
+        "fillet2d" => 2,
+        "chamfer2d" => 1,
+        "offset2d" => 3,
+        "union2d" | "cut2d" | "intersect2d" => 1,
+        "extrude2d" => 2,
         "bevel" => 3,
         "shell" | "extrude" | "subsurf" | "subdiv" => 2,
         "inset" => 3,
@@ -760,8 +864,29 @@ const CALL_NAMES: &[&str] = &[
     "bezier",
     "nurbs",
     "bspline",
+    "rect2d",
+    "circle2d",
+    "ellipse2d",
+    "slot2d",
+    "regpoly2d",
+    "fillet2d",
+    "chamfer2d",
+    "offset2d",
+    "union2d",
+    "cut2d",
+    "intersect2d",
     "clearance",
+    "swing_clear",
+    "slide_clear",
+    "grounded",
+    "connected",
     "section",
+    "section_loops",
+    "section_area",
+    "volume",
+    "size_x",
+    "size_y",
+    "size_z",
     "features",
     "facts",
     "checkpoint",
@@ -808,6 +933,20 @@ const PIPE_OP_NAMES: &[&str] = &[
     "sub",
     "diff",
     "intersect",
+    "smooth_add",
+    "sadd",
+    "smooth_cut",
+    "scut",
+    "smooth_intersect",
+    "sintersect",
+    "repair",
+    "fillet2d",
+    "chamfer2d",
+    "offset2d",
+    "union2d",
+    "cut2d",
+    "intersect2d",
+    "extrude2d",
     "bevel",
     "shell",
     "extrude",
@@ -921,7 +1060,7 @@ fn is_bare_selector_kw(id: &str) -> bool {
 fn is_builtin_name(name: &str) -> bool {
     CALL_NAMES.contains(&name)
         || PIPE_OP_NAMES.contains(&name)
-        || matches!(name, "def" | "for" | "in" | "range")
+        || matches!(name, "def" | "assert" | "for" | "in" | "range")
         || is_reserved_constant(name)
 }
 
@@ -940,7 +1079,31 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "points", "pts", "degree", "deg", "segs", "segments", "weights",
         ],
         "clearance" => &["a", "b"],
-        "section" => &["part", "p", "z"],
+        "swing_clear" => &[
+            "moving", "part", "a", "obstacle", "other", "b", "origin", "pivot", "at", "axis",
+            "deg", "angle", "max_deg", "steps", "tol",
+        ],
+        "slide_clear" => &[
+            "moving", "part", "a", "obstacle", "other", "b", "dir", "axis", "dist", "distance",
+            "steps", "tol",
+        ],
+        "grounded" => &["part", "p", "z", "tol"],
+        "connected" => &["part", "p", "tol"],
+        "section" | "section_loops" | "section_area" => &["part", "p", "z"],
+        "volume" | "size_x" | "size_y" | "size_z" => &["part", "p"],
+        "rect2d" => &["w", "width", "h", "height", "at", "center", "r", "radius", "segs", "segments"],
+        "circle2d" => &["r", "radius", "at", "center", "segs", "segments"],
+        "ellipse2d" => &["rx", "ry", "at", "center", "segs", "segments"],
+        "slot2d" => &["length", "len", "l", "width", "w", "at", "center", "segs", "segments"],
+        "regpoly2d" => &["n", "sides", "r", "radius", "at", "center", "rot", "rotate"],
+        "fillet2d" => &["points", "pts", "profile", "r", "radius", "segs", "segments"],
+        "chamfer2d" => &["points", "pts", "profile", "d", "dist", "distance"],
+        "offset2d" => &["points", "pts", "profile", "d", "delta", "dist", "join", "segs", "segments"],
+        "union2d" | "cut2d" | "intersect2d" => &["a", "b", "other"],
+        "smooth_add" | "sadd" | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" => {
+            &["a", "b", "other", "r", "radius", "k", "voxel_size", "size"]
+        }
+        "repair" => &["mesh", "part", "weld_tol", "tol", "fill_holes", "fix_winding"],
         "features" | "facts" => &["part", "p"],
         "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
         "group" => &["path", "name", "parts", "children", "pivot"],
@@ -985,6 +1148,15 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
 fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
     Some(match op_name {
         "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at"],
+        "smooth_add" | "sadd" | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" => {
+            &["other", "b", "r", "radius", "k", "voxel_size", "size", "at"]
+        }
+        "repair" => &["weld_tol", "tol", "fill_holes", "fix_winding"],
+        "fillet2d" => &["r", "radius", "segs", "segments"],
+        "chamfer2d" => &["d", "dist", "distance"],
+        "offset2d" => &["d", "delta", "dist", "join", "segs", "segments"],
+        "union2d" | "cut2d" | "intersect2d" => &["other", "b"],
+        "extrude2d" => &["z0", "z1", "holes", "rot", "rotate", "at", "center"],
         "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments"],
         "shell" => &["t", "thickness", "wall", "open_top"],
         "extrude" => &["faces", "dist", "d"],
@@ -1085,6 +1257,103 @@ fn is_boolean_op(name: &str) -> bool {
 }
 
 #[inline]
+fn is_smooth_boolean_op(name: &str) -> bool {
+    matches!(
+        name,
+        "smooth_add" | "sadd" | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect"
+    )
+}
+
+#[inline]
+fn is_sketch_pipe_op(name: &str) -> bool {
+    matches!(
+        name,
+        "fillet2d" | "chamfer2d" | "offset2d" | "union2d" | "cut2d" | "intersect2d" | "extrude2d"
+    )
+}
+
+fn loop_2d_to_val(pts: Vec<(f64, f64)>) -> Val {
+    Val::List(
+        pts.into_iter()
+            .map(|(x, y)| Val::List(vec![Val::Num(x), Val::Num(y)]))
+            .collect(),
+    )
+}
+
+fn region_2d_to_val(mut loops: Vec<Vec<(f64, f64)>>) -> Val {
+    if loops.len() == 1 {
+        loop_2d_to_val(loops.remove(0))
+    } else {
+        Val::List(loops.into_iter().map(loop_2d_to_val).collect())
+    }
+}
+
+fn is_cmp_tok(t: &Tok) -> bool {
+    matches!(
+        t,
+        Tok::EqEq | Tok::BangEq | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
+    )
+}
+
+fn eval_comparison(op: &Tok, lhs: &Val, rhs: &Val, ctx: &str) -> Result<(bool, String), String> {
+    let sym = match op {
+        Tok::EqEq => "==",
+        Tok::BangEq => "!=",
+        Tok::Lt => "<",
+        Tok::Le => "<=",
+        Tok::Gt => ">",
+        Tok::Ge => ">=",
+        _ => return Err(format!("{ctx}: expected comparison operator")),
+    };
+    match (lhs, rhs) {
+        (Val::Num(a), Val::Num(b)) => {
+            if !a.is_finite() || !b.is_finite() {
+                return Err(format!("{ctx}: non-finite number in comparison ({a} {sym} {b})"));
+            }
+            let tol = 1e-9 * (1.0 + a.abs().max(b.abs()));
+            let ok = match op {
+                Tok::EqEq => (a - b).abs() <= tol,
+                Tok::BangEq => (a - b).abs() > tol,
+                Tok::Lt => a < b,
+                Tok::Le => *a <= b + 1e-12,
+                Tok::Gt => a > b,
+                Tok::Ge => *a >= b - 1e-12,
+                _ => false,
+            };
+            let detail = format!("expected {a:.6} {sym} {b:.6} (delta={:+.6})", a - b);
+            Ok((ok, detail))
+        }
+        (Val::Bool(a), Val::Bool(b)) => {
+            let ok = match op {
+                Tok::EqEq => a == b,
+                Tok::BangEq => a != b,
+                _ => {
+                    return Err(format!(
+                        "{ctx}: operator '{sym}' is not valid for booleans (use '==' or '!=')"
+                    ))
+                }
+            };
+            Ok((ok, format!("expected {a} {sym} {b}")))
+        }
+        (Val::Str(a), Val::Str(b)) => {
+            let ok = match op {
+                Tok::EqEq => a == b,
+                Tok::BangEq => a != b,
+                _ => {
+                    return Err(format!(
+                        "{ctx}: operator '{sym}' is not valid for strings (use '==' or '!=')"
+                    ))
+                }
+            };
+            Ok((ok, format!("expected \"{a}\" {sym} \"{b}\"")))
+        }
+        _ => Err(format!(
+            "{ctx}: cannot compare incompatible values with '{sym}'"
+        )),
+    }
+}
+
+#[inline]
 fn is_inplace_refinement_op(name: &str) -> bool {
     matches!(
         name,
@@ -1106,6 +1375,7 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "unwrap"
             | "uv"
             | "remesh"
+            | "repair"
             | "bisect"
     )
 }
@@ -1274,6 +1544,12 @@ impl<'a> Parser<'a> {
             && !matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::Eq))
         {
             return self.parse_def_stmt();
+        }
+        // Check `assert <expr> [, "msg"]`
+        if matches!(self.peek(), Tok::Ident(s) if s == "assert")
+            && !matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::Eq))
+        {
+            return self.parse_assert_stmt();
         }
         if matches!(
             self.toks.get(self.pos..self.pos + 3),
@@ -1531,6 +1807,42 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn parse_assert_stmt(&mut self) -> Result<(), String> {
+        let assert_line = self.line();
+        let ctx = format!("line {assert_line}: assert");
+        self.bump(); // 'assert'
+        let (lhs, _) = self.parse_pipe_impl(false)?;
+        let (ok, detail) = if is_cmp_tok(self.peek()) {
+            let op = self.bump();
+            let (rhs, _) = self.parse_pipe_impl(false)?;
+            eval_comparison(&op, &lhs, &rhs, &ctx)?
+        } else {
+            let b = lhs.as_bool(&ctx)?;
+            (b, "condition evaluated to false".to_string())
+        };
+        let custom_msg = if matches!(self.peek(), Tok::Comma) {
+            self.bump();
+            Some(self.parse_pipe()?.as_str(&ctx)?.to_string())
+        } else {
+            None
+        };
+        if !ok {
+            let reason = match custom_msg {
+                Some(m) => format!("{m} ({detail})"),
+                None => detail,
+            };
+            let typed = crate::LangError::InvariantViolation {
+                context: format!("line {assert_line}"),
+                part: "assert".to_string(),
+                reason,
+            };
+            let msg = typed.to_string();
+            self.invariant_err = Some(typed);
+            return Err(msg);
+        }
+        Ok(())
+    }
+
     fn parse_pipe(&mut self) -> Result<Val, String> {
         let (mut val, certs) = self.parse_pipe_certified()?;
         if let (Val::Mesh(ref mut m), Some((si, mf))) = (&mut val, certs) {
@@ -1541,7 +1853,12 @@ impl<'a> Parser<'a> {
         Ok(val)
     }
 
+    #[inline]
     fn parse_pipe_certified(&mut self) -> Result<(Val, Option<(bool, bool)>), String> {
+        self.parse_pipe_impl(true)
+    }
+
+    fn parse_pipe_impl(&mut self, allow_cmp: bool) -> Result<(Val, Option<(bool, bool)>), String> {
         self.enter()?;
         let res = (|| {
             let head_start = self.pos;
@@ -1571,7 +1888,7 @@ impl<'a> Parser<'a> {
                         ))
                     }
                 };
-                let is_bool = is_boolean_op(&op_name);
+                let is_bool = is_boolean_op(&op_name) || is_smooth_boolean_op(&op_name);
                 if is_inplace_refinement_op(&op_name) {
                     used_refine_op = true;
                 }
@@ -1584,6 +1901,12 @@ impl<'a> Parser<'a> {
                     used_bool_op = true;
                 }
                 let (pos_args, kw_args) = args_res?;
+                if is_sketch_pipe_op(&op_name) {
+                    first_pipe = false;
+                    pipe_certs = None;
+                    cur = self.apply_sketch_pipe_op(cur, &op_name, pos_args, kw_args, line)?;
+                    continue;
+                }
                 let was_list = matches!(cur, Val::List(_));
                 let base = self.mesh_or_union(cur, &format!("line {line}: pipe into '{op_name}'"))?;
                 if was_list
@@ -1617,6 +1940,14 @@ impl<'a> Parser<'a> {
                         self.refined_reads.push(id);
                     }
                 }
+            }
+            if allow_cmp && is_cmp_tok(self.peek()) {
+                let cmp_line = self.line();
+                let op = self.bump();
+                let (rhs, _) = self.parse_pipe_impl(false)?;
+                let (ok, _) =
+                    eval_comparison(&op, &cur, &rhs, &format!("line {cmp_line}: comparison"))?;
+                return Ok((Val::Bool(ok), None));
             }
             Ok((cur, pipe_certs))
         })();
@@ -1753,7 +2084,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Ident(id) => {
                 if matches!(self.peek(), Tok::LParen) {
-                    let is_bool = is_boolean_op(&id);
+                    let is_bool = is_boolean_op(&id) || is_smooth_boolean_op(&id);
                     if is_bool {
                         self.bool_read_depth += 1;
                     }
@@ -2391,7 +2722,17 @@ impl<'a> Parser<'a> {
                 };
                 let rep = sculta_core::spatial::clearance(&ma, &mb);
                 self.scene.push_note(rep.summary(a_name, b_name));
-                return Ok(Val::Num(rep.min_distance));
+                return Ok(Val::Num(if rep.intersecting { -1e-6 } else { rep.min_distance }));
+            }
+            "swing_clear" | "slide_clear" | "grounded" | "connected" | "section_loops"
+            | "section_area" | "volume" | "size_x" | "size_y" | "size_z" => {
+                return self.eval_spatial_query_call(name, &pos, &kw, arg_names, &ctx);
+            }
+            "rect2d" | "circle2d" | "ellipse2d" | "slot2d" | "regpoly2d" => {
+                return self.eval_sketch2d_prim_call(name, &pos, &kw, &ctx);
+            }
+            "fillet2d" | "chamfer2d" | "offset2d" | "union2d" | "cut2d" | "intersect2d" => {
+                return self.eval_sketch2d_op_call(name, pos, kw, line, &ctx);
             }
             "section" => {
                 let (m, part_name) = if let Some(v) = pos.first() {
@@ -2755,9 +3096,10 @@ impl<'a> Parser<'a> {
                 return Ok(Val::Bool(true));
             }
             // Functional call equivalents of pipeline ops: e.g. cut(base, cyl(...)), bevel(nut, top_rim, 0.1)
-            "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "bevel" | "shell"
-            | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
-            | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
+            "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "smooth_add" | "sadd"
+            | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" | "repair" | "bevel"
+            | "shell" | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate"
+            | "rot" | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial" | "mat" | "material"
             | "color" | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
@@ -2938,27 +3280,28 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             "extrude2d" => {
-                let pts = kw
+                let prof_val = kw
                     .get("points")
                     .or_else(|| kw.get("pts"))
                     .or_else(|| pos.first())
-                    .ok_or(format!("{ctx}: missing points"))?
-                    .as_vec2_list(&ctx)?;
+                    .ok_or(format!("{ctx}: missing points"))?;
+                let mut loops = prof_val.as_region_2d(&ctx)?;
                 let z0 = get_num(1, "z0", Some(0.0))?;
                 let z1 = get_num(2, "z1", Some(1.0))?;
                 if let Some(holes_v) = kw.get("holes") {
-                    let mut holes: Vec<Vec<(f64, f64)>> = Vec::new();
                     if let Val::List(items) = holes_v {
                         for h in items {
-                            holes.push(h.as_vec2_list(&ctx)?);
+                            loops.push(h.as_vec2_list(&ctx)?);
                         }
                     } else {
                         return Err(format!("{ctx}: holes must be list of 2D polygons"));
                     }
-                    sculta_core::curves::make_extrude_2d_with_holes(&pts, &holes, z0, z1, op_id)
+                }
+                if loops.len() == 1 {
+                    sculta_core::primitives::make_extrude_2d(&loops[0], z0, z1, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 } else {
-                    sculta_core::primitives::make_extrude_2d(&pts, z0, z1, op_id)
+                    sculta_core::sketch2d::extrude_region_2d(&loops, z0, z1, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 }
             }
@@ -3269,6 +3612,490 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Val::Mesh(Arc::new(mesh)))
+    }
+
+    #[inline(never)]
+    fn eval_spatial_query_call(
+        &mut self,
+        name: &str,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        arg_names: &ArgNames,
+        ctx: &str,
+    ) -> Result<Val, String> {
+        let get_num = |idx: usize, key: &str, def: Option<f64>| -> Result<f64, String> {
+            if let Some(v) = kw.get(key) {
+                v.as_num(ctx)
+            } else if let Some(v) = pos.get(idx) {
+                v.as_num(ctx)
+            } else if let Some(d) = def {
+                Ok(d)
+            } else {
+                Err(format!("{ctx}: missing argument '{key}'"))
+            }
+        };
+        let get_num_any = |idx: usize, keys: &[&str], def: Option<f64>| -> Result<f64, String> {
+            for k in keys {
+                if let Some(v) = kw.get(*k) {
+                    return v.as_num(ctx);
+                }
+            }
+            if let Some(v) = pos.get(idx) {
+                v.as_num(ctx)
+            } else if let Some(d) = def {
+                Ok(d)
+            } else {
+                Err(format!("{ctx}: missing argument '{}'", keys[0]))
+            }
+        };
+        match name {
+            "swing_clear" => {
+                let (moving, m_name) = if let Some(v) = pos.first() {
+                    (
+                        v.as_mesh(ctx)?,
+                        arg_names
+                            .pos
+                            .first()
+                            .and_then(|o| o.as_deref())
+                            .unwrap_or("moving"),
+                    )
+                } else if let Some(v) = kw
+                    .get("moving")
+                    .or_else(|| kw.get("part"))
+                    .or_else(|| kw.get("a"))
+                {
+                    (v.as_mesh(ctx)?, "moving")
+                } else {
+                    return Err(format!("{ctx}: missing moving part"));
+                };
+                let (obs, o_name) = if let Some(v) = pos.get(1) {
+                    (
+                        v.as_mesh(ctx)?,
+                        arg_names
+                            .pos
+                            .get(1)
+                            .and_then(|o| o.as_deref())
+                            .unwrap_or("obstacle"),
+                    )
+                } else if let Some(v) = kw
+                    .get("obstacle")
+                    .or_else(|| kw.get("other"))
+                    .or_else(|| kw.get("b"))
+                {
+                    (v.as_mesh(ctx)?, "obstacle")
+                } else {
+                    return Err(format!("{ctx}: missing obstacle part"));
+                };
+                let origin = kw
+                    .get("origin")
+                    .or_else(|| kw.get("pivot"))
+                    .or_else(|| kw.get("at"))
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_vec3(ctx))
+                    .transpose()?
+                    .unwrap_or(Vec3::ZERO);
+                let axis = if let Some(av) = kw.get("axis").or_else(|| pos.get(3)) {
+                    parse_dir_vec(av, ctx)?
+                } else {
+                    Vec3::Z
+                };
+                let deg = get_num_any(4, &["deg", "angle", "max_deg"], Some(90.0))?;
+                let steps = whole_count(get_num(5, "steps", Some(24.0))?, ctx)?;
+                let tol = get_num(6, "tol", Some(0.0))?;
+                let rep = sculta_core::spatial::swing_clearance(
+                    &moving, &obs, origin, axis, deg, steps, tol,
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?;
+                self.scene
+                    .push_note(rep.summary("swing_clear", m_name, o_name, "deg"));
+                Ok(Val::Num(rep.min_clearance))
+            }
+            "slide_clear" => {
+                let (moving, m_name) = if let Some(v) = pos.first() {
+                    (
+                        v.as_mesh(ctx)?,
+                        arg_names
+                            .pos
+                            .first()
+                            .and_then(|o| o.as_deref())
+                            .unwrap_or("moving"),
+                    )
+                } else if let Some(v) = kw
+                    .get("moving")
+                    .or_else(|| kw.get("part"))
+                    .or_else(|| kw.get("a"))
+                {
+                    (v.as_mesh(ctx)?, "moving")
+                } else {
+                    return Err(format!("{ctx}: missing moving part"));
+                };
+                let (obs, o_name) = if let Some(v) = pos.get(1) {
+                    (
+                        v.as_mesh(ctx)?,
+                        arg_names
+                            .pos
+                            .get(1)
+                            .and_then(|o| o.as_deref())
+                            .unwrap_or("obstacle"),
+                    )
+                } else if let Some(v) = kw
+                    .get("obstacle")
+                    .or_else(|| kw.get("other"))
+                    .or_else(|| kw.get("b"))
+                {
+                    (v.as_mesh(ctx)?, "obstacle")
+                } else {
+                    return Err(format!("{ctx}: missing obstacle part"));
+                };
+                let dir = if let Some(dv) = kw
+                    .get("dir")
+                    .or_else(|| kw.get("axis"))
+                    .or_else(|| pos.get(2))
+                {
+                    parse_dir_vec(dv, ctx)?
+                } else {
+                    Vec3::X
+                };
+                let dist = get_num_any(3, &["dist", "distance"], None)?;
+                let steps = whole_count(get_num(4, "steps", Some(24.0))?, ctx)?;
+                let tol = get_num(5, "tol", Some(0.0))?;
+                let rep =
+                    sculta_core::spatial::slide_clearance(&moving, &obs, dir, dist, steps, tol)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                self.scene
+                    .push_note(rep.summary("slide_clear", m_name, o_name, ""));
+                Ok(Val::Num(rep.min_clearance))
+            }
+            "grounded" => {
+                let m = pos
+                    .first()
+                    .or_else(|| kw.get("part"))
+                    .or_else(|| kw.get("p"))
+                    .ok_or_else(|| format!("{ctx}: missing part"))?
+                    .as_mesh(ctx)?;
+                let z = get_num(1, "z", Some(0.0))?;
+                let tol = get_num(2, "tol", Some(1e-4))?;
+                let bb = m.aabb();
+                Ok(Val::Bool(bb.is_valid() && (bb.min.z - z).abs() <= tol))
+            }
+            "connected" => {
+                let tol = kw
+                    .get("tol")
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_num(ctx))
+                    .transpose()?;
+                if let Some(v) = pos
+                    .first()
+                    .or_else(|| kw.get("part"))
+                    .or_else(|| kw.get("p"))
+                {
+                    let m = v.as_mesh(ctx)?;
+                    return Ok(Val::Bool(
+                        sculta_core::MeshInvariants::compute(&m).components == 1,
+                    ));
+                }
+                let names = self.scene.part_names();
+                let meshes: Vec<(String, Arc<PolyMesh>)> = names
+                    .into_iter()
+                    .filter_map(|n| self.scene.get_part(&n).ok().map(|m| (n, Arc::clone(m))))
+                    .collect();
+                let refs: Vec<(&str, &PolyMesh)> =
+                    meshes.iter().map(|(n, m)| (n.as_str(), m.as_ref())).collect();
+                let (ok, _) = sculta_core::spatial::is_assembly_connected(&refs, tol);
+                Ok(Val::Bool(ok))
+            }
+            "section_loops" | "section_area" => {
+                let m = pos
+                    .first()
+                    .or_else(|| kw.get("part"))
+                    .or_else(|| kw.get("p"))
+                    .ok_or_else(|| format!("{ctx}: missing part"))?
+                    .as_mesh(ctx)?;
+                let z = get_num(1, "z", Some(0.0))?;
+                let rep = sculta_core::spatial::section_z(&m, z);
+                Ok(Val::Num(if name == "section_loops" {
+                    rep.loops as f64
+                } else {
+                    rep.area
+                }))
+            }
+            _ => {
+                let m = pos
+                    .first()
+                    .or_else(|| kw.get("part"))
+                    .or_else(|| kw.get("p"))
+                    .ok_or_else(|| format!("{ctx}: missing part"))?
+                    .as_mesh(ctx)?;
+                let v = match name {
+                    "volume" => sculta_core::MeshInvariants::compute(&m).signed_volume.abs(),
+                    "size_x" => m.aabb().size().x,
+                    "size_y" => m.aabb().size().y,
+                    _ => m.aabb().size().z,
+                };
+                finite_result(v, ctx)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn eval_sketch2d_prim_call(
+        &self,
+        name: &str,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        ctx: &str,
+    ) -> Result<Val, String> {
+        let get_num = |idx: usize, key: &str, def: Option<f64>| -> Result<f64, String> {
+            if let Some(v) = kw.get(key) {
+                v.as_num(ctx)
+            } else if let Some(v) = pos.get(idx) {
+                v.as_num(ctx)
+            } else if let Some(d) = def {
+                Ok(d)
+            } else {
+                Err(format!("{ctx}: missing argument '{key}'"))
+            }
+        };
+        let get_num_any = |idx: usize, keys: &[&str], def: Option<f64>| -> Result<f64, String> {
+            for k in keys {
+                if let Some(v) = kw.get(*k) {
+                    return v.as_num(ctx);
+                }
+            }
+            if let Some(v) = pos.get(idx) {
+                v.as_num(ctx)
+            } else if let Some(d) = def {
+                Ok(d)
+            } else {
+                Err(format!("{ctx}: missing argument '{}'", keys[0]))
+            }
+        };
+        let at = kw
+            .get("at")
+            .or_else(|| kw.get("center"))
+            .map(|v| v.as_vec2(ctx))
+            .transpose()?
+            .unwrap_or((0.0, 0.0));
+        let pts = match name {
+            "rect2d" => {
+                let w = get_num_any(0, &["w", "width"], None)?;
+                let h = get_num_any(1, &["h", "height"], Some(w))?;
+                let r = get_num_any(2, &["r", "radius"], Some(0.0))?;
+                let segs = whole_count(get_num_any(3, &["segs", "segments"], Some(8.0))?, ctx)?;
+                sculta_core::sketch2d::rect_2d(w, h, at, r, segs)
+            }
+            "circle2d" => {
+                let r = get_num_any(0, &["r", "radius"], None)?;
+                let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, ctx)?;
+                sculta_core::sketch2d::circle_2d(r, at, segs)
+            }
+            "ellipse2d" => {
+                let rx = get_num(0, "rx", None)?;
+                let ry = get_num(1, "ry", None)?;
+                let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, ctx)?;
+                sculta_core::sketch2d::ellipse_2d(rx, ry, at, segs)
+            }
+            "slot2d" => {
+                let length = get_num_any(0, &["length", "len", "l"], None)?;
+                let width = get_num_any(1, &["width", "w"], None)?;
+                let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(16.0))?, ctx)?;
+                sculta_core::sketch2d::slot_2d(length, width, at, segs)
+            }
+            _ => {
+                let n = whole_count(get_num_any(0, &["n", "sides"], None)?, ctx)?;
+                let r = get_num_any(1, &["r", "radius"], None)?;
+                let rot = get_num_any(2, &["rot", "rotate"], Some(0.0))?;
+                sculta_core::sketch2d::regpoly_2d(n, r, at, rot)
+            }
+        }
+        .map_err(|e| format!("{ctx}: {e}"))?;
+        Ok(loop_2d_to_val(pts))
+    }
+
+    #[inline(never)]
+    fn eval_sketch2d_op_call(
+        &mut self,
+        name: &str,
+        pos: Vec<Val>,
+        mut kw: HashMap<String, Val>,
+        line: usize,
+        ctx: &str,
+    ) -> Result<Val, String> {
+        let first_opt = pos
+            .first()
+            .or_else(|| kw.get("points"))
+            .or_else(|| kw.get("pts"))
+            .or_else(|| kw.get("profile"))
+            .or_else(|| kw.get("a"))
+            .cloned();
+        let first = first_opt.ok_or_else(|| format!("{ctx}: missing 2D profile"))?;
+        let rest = if !pos.is_empty() {
+            pos[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        kw.remove("points");
+        kw.remove("pts");
+        kw.remove("profile");
+        kw.remove("a");
+        self.apply_sketch_pipe_op(first, name, rest, kw, line)
+    }
+
+    #[inline(never)]
+    fn apply_sketch_pipe_op(
+        &mut self,
+        input: Val,
+        op_name: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        line: usize,
+    ) -> Result<Val, String> {
+        let ctx = format!("line {line}: | {op_name}()");
+        if let Some(allowed) = allowed_pipe_kwargs(op_name) {
+            check_allowed_kwargs(&kw, allowed, &ctx)?;
+        }
+        check_positional_count(
+            pos.len(),
+            max_pipe_positional(op_name),
+            allowed_pipe_kwargs(op_name),
+            &ctx,
+        )?;
+        let region_a = input.as_region_2d(&ctx)?;
+        match op_name {
+            "fillet2d" => {
+                let r = kw
+                    .get("r")
+                    .or_else(|| kw.get("radius"))
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing fillet radius r"))?
+                    .as_num(&ctx)?;
+                let segs = whole_count(
+                    kw.get("segs")
+                        .or_else(|| kw.get("segments"))
+                        .or_else(|| pos.get(1))
+                        .map(|v| v.as_num(&ctx))
+                        .transpose()?
+                        .unwrap_or(6.0),
+                    &ctx,
+                )?;
+                let mut out = Vec::with_capacity(region_a.len());
+                for lp in &region_a {
+                    out.push(
+                        sculta_core::sketch2d::fillet_2d(lp, r, segs)
+                            .map_err(|e| format!("{ctx}: {e}"))?,
+                    );
+                }
+                Ok(region_2d_to_val(out))
+            }
+            "chamfer2d" => {
+                let d = kw
+                    .get("d")
+                    .or_else(|| kw.get("dist"))
+                    .or_else(|| kw.get("distance"))
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing chamfer distance d"))?
+                    .as_num(&ctx)?;
+                let mut out = Vec::with_capacity(region_a.len());
+                for lp in &region_a {
+                    out.push(
+                        sculta_core::sketch2d::chamfer_2d(lp, d)
+                            .map_err(|e| format!("{ctx}: {e}"))?,
+                    );
+                }
+                Ok(region_2d_to_val(out))
+            }
+            "offset2d" => {
+                let d = kw
+                    .get("d")
+                    .or_else(|| kw.get("delta"))
+                    .or_else(|| kw.get("dist"))
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing offset distance d"))?
+                    .as_num(&ctx)?;
+                let join_str = kw
+                    .get("join")
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or("miter");
+                let join = sculta_core::sketch2d::JoinStyle2d::parse(join_str)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                let segs = whole_count(
+                    kw.get("segs")
+                        .or_else(|| kw.get("segments"))
+                        .or_else(|| pos.get(2))
+                        .map(|v| v.as_num(&ctx))
+                        .transpose()?
+                        .unwrap_or(6.0),
+                    &ctx,
+                )?;
+                let mut out = Vec::new();
+                for lp in &region_a {
+                    let loops = sculta_core::sketch2d::offset_2d(lp, d, join, segs)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    out.extend(loops);
+                }
+                Ok(region_2d_to_val(out))
+            }
+            "union2d" | "cut2d" | "intersect2d" => {
+                let other_val = pos
+                    .first()
+                    .or_else(|| kw.get("other"))
+                    .or_else(|| kw.get("b"))
+                    .ok_or_else(|| format!("{ctx}: missing second 2D profile"))?;
+                let region_b = other_val.as_region_2d(&ctx)?;
+                let op = match op_name {
+                    "union2d" => sculta_core::sketch2d::BoolOp2d::Union,
+                    "cut2d" => sculta_core::sketch2d::BoolOp2d::Difference,
+                    _ => sculta_core::sketch2d::BoolOp2d::Intersection,
+                };
+                let loops = sculta_core::sketch2d::boolean_2d(&region_a, &region_b, op)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(region_2d_to_val(loops))
+            }
+            "extrude2d" => {
+                let z0 = kw
+                    .get("z0")
+                    .or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                let z1 = kw
+                    .get("z1")
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                let mut loops = region_a;
+                if let Some(holes_v) = kw.get("holes") {
+                    if let Val::List(items) = holes_v {
+                        for h in items {
+                            loops.push(h.as_vec2_list(&ctx)?);
+                        }
+                    } else {
+                        return Err(format!("{ctx}: holes must be list of 2D polygons"));
+                    }
+                }
+                let op_id = self.scene.next_op();
+                let mut mesh = if loops.len() == 1 {
+                    sculta_core::primitives::make_extrude_2d(&loops[0], z0, z1, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                } else {
+                    sculta_core::sketch2d::extrude_region_2d(&loops, z0, z1, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                };
+                if let Some(rot) = kw.get("rot").or_else(|| kw.get("rotate")) {
+                    let rv = rot.as_vec3(&ctx)?;
+                    mesh.rotate_deg(rv.x, rv.y, rv.z);
+                }
+                if let Some(at) = kw.get("at").or_else(|| kw.get("center")) {
+                    let p = at.as_vec3(&ctx)?;
+                    mesh.translate(p);
+                }
+                Ok(Val::Mesh(Arc::new(mesh)))
+            }
+            _ => Err(format!("{ctx}: unknown 2D op '{op_name}'")),
+        }
     }
 
     /// A mesh, or a list of meshes taken as their boolean union, so
@@ -4260,6 +5087,75 @@ impl<'a> Parser<'a> {
                     params.multiply = mv.as_bool(&ctx)?;
                 }
                 sculta_core::ops::op_vcolor(&mesh, &params).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "smooth_add" | "sadd" | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" => {
+                let other_val = pos
+                    .first()
+                    .or_else(|| kw.get("other"))
+                    .or_else(|| kw.get("b"))
+                    .ok_or_else(|| format!("{ctx}: missing operand mesh"))?;
+                let mut other = match other_val {
+                    Val::List(items) => {
+                        let m = self.mesh_or_union(Val::List(items.clone()), &ctx)?;
+                        Arc::unwrap_or_clone(m)
+                    }
+                    v => v.as_mesh(&ctx)?,
+                };
+                if let Some(at) = kw.get("at") {
+                    let p = at.as_vec3(&ctx)?;
+                    other.translate(p);
+                }
+                let r = kw
+                    .get("r")
+                    .or_else(|| kw.get("radius"))
+                    .or_else(|| kw.get("k"))
+                    .or_else(|| pos.get(1))
+                    .ok_or_else(|| format!("{ctx}: missing smooth blend radius r"))?
+                    .as_num(&ctx)?;
+                let voxel_size = kw
+                    .get("voxel_size")
+                    .or_else(|| kw.get("size"))
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                let op = match op_name {
+                    "smooth_add" | "sadd" => sculta_core::sdf_blend::SmoothBoolOp::Union,
+                    "smooth_cut" | "scut" => sculta_core::sdf_blend::SmoothBoolOp::Difference,
+                    _ => sculta_core::sdf_blend::SmoothBoolOp::Intersection,
+                };
+                sculta_core::sdf_blend::smooth_boolean(&mesh, &other, op, r, voxel_size, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))
+            }
+            "repair" => {
+                let weld_tol = kw
+                    .get("weld_tol")
+                    .or_else(|| kw.get("tol"))
+                    .or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                let fill_holes = kw
+                    .get("fill_holes")
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(true);
+                let fix_winding = kw
+                    .get("fix_winding")
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(true);
+                let opts = sculta_core::repair::RepairOptions {
+                    weld_tol,
+                    fill_holes,
+                    fix_winding,
+                };
+                let (repaired, report) = sculta_core::repair::repair_mesh(&mesh, &opts);
+                let target = self.current_target.as_deref().unwrap_or("mesh");
+                self.scene.push_note(report.summary(target));
+                Ok(repaired)
             }
             "remesh" => {
                 let vs = kw

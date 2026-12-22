@@ -39,6 +39,7 @@ struct ExportOptions<'a> {
     is_scene: bool,
     size: usize,
     view: &'a str,
+    mode: sculta_core::RenderMode,
 }
 
 struct ToolCallResult {
@@ -103,7 +104,8 @@ fn tools_schema() -> Value {
                     "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer" },
-                    "view": { "type": "string", "enum": ["quad", "front", "back", "right", "left", "top", "iso"] }
+                    "view": { "type": "string", "enum": ["quad", "front", "back", "right", "left", "top", "iso"] },
+                    "mode": { "type": "string", "enum": ["shaded", "section", "wire", "scale"] }
                 },
                 "required": ["code"]
             }
@@ -116,7 +118,7 @@ fn tools_schema() -> Value {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["deform", "curves", "uv", "normals", "remesh", "scene"],
+                        "enum": ["deform", "curves", "uv", "normals", "remesh", "scene", "stdlib"],
                         "description": "Spec topic."
                     },
                     "part": { "type": "string" },
@@ -147,7 +149,8 @@ fn tools_schema() -> Value {
                     "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer", "description": "PNG px." },
-                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" }
+                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" },
+                    "mode": { "type": "string", "enum": ["shaded", "section", "wire", "scale"] }
                 }
             }
         }
@@ -253,6 +256,8 @@ fn export_options<'a>(args: &'a Value, paths: &[String]) -> Result<ExportOptions
     let size = opt_arg(args, "size", "an integer", |v| v.as_f64().filter(|n| n.fract() == 0.0))?
         .unwrap_or(512.0);
     let view = opt_arg(args, "view", "a string", Value::as_str)?.unwrap_or("quad").trim();
+    let mode_raw = opt_arg(args, "mode", "a string", Value::as_str)?.unwrap_or("shaded").trim();
+    let mode = sculta_core::RenderMode::parse(mode_raw).map_err(|e| format!("ERR: {e}"))?;
     if paths.iter().any(|p| Path::new(p).extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))) {
         if !(0.0..=u32::MAX as f64).contains(&size) {
             return Err(format!("ERR: 'size' must be a non-negative 32-bit integer, got {size}"));
@@ -263,7 +268,7 @@ fn export_options<'a>(args: &'a Value, paths: &[String]) -> Result<ExportOptions
             return Err("ERR: 'view' must name a preview angle: quad, front, back, right, left, top, or iso".into());
         }
     }
-    Ok(ExportOptions { part, is_scene, size: size as usize, view })
+    Ok(ExportOptions { part, is_scene, size: size as usize, view, mode })
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -282,6 +287,7 @@ fn export_single_path(
     is_scene: bool,
     size: usize,
     view: &str,
+    mode: sculta_core::RenderMode,
 ) -> Result<(String, Option<Vec<u8>>), String> {
     let path = PathBuf::from(p);
     if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
@@ -297,7 +303,7 @@ fn export_single_path(
         if ext == "png" {
             let t0 = Instant::now();
             let bytes = scene
-                .render_preview_scene_view_bytes(size, view)
+                .render_preview_scene_view_bytes_with_mode(size, view, mode)
                 .and_then(|bytes| {
                     std::fs::write(&path, &bytes)
                         .map(|()| bytes)
@@ -306,8 +312,13 @@ fn export_single_path(
                 .map_err(|e| format!("ERR: {e}"))?;
             scene.mark_rendered();
             let (w, h) = png_dimensions(&bytes).unwrap_or((size as u32, size as u32));
+            let mode_tag = if mode == sculta_core::RenderMode::Shaded {
+                String::new()
+            } else {
+                format!(" [{}]", mode.as_str())
+            };
             let msg = format!(
-                "OK rendered {w}x{h} scene {view} preview '{p}' (parts={}) [{:.2}ms]",
+                "OK rendered {w}x{h} scene {view}{mode_tag} preview '{p}' (parts={}) [{:.2}ms]",
                 scene.part_names().len(),
                 t0.elapsed().as_secs_f64() * 1000.0
             );
@@ -338,7 +349,7 @@ fn export_single_path(
     } else if ext == "png" {
         let t0 = Instant::now();
         let bytes = scene
-            .render_preview_view_bytes(part, size, view)
+            .render_preview_view_bytes_with_mode(part, size, view, mode)
             .and_then(|bytes| {
                 std::fs::write(&path, &bytes)
                     .map(|()| bytes)
@@ -347,8 +358,13 @@ fn export_single_path(
             .map_err(|e| format!("ERR: {e}"))?;
         scene.mark_rendered();
         let (w, h) = png_dimensions(&bytes).unwrap_or((size as u32, size as u32));
+        let mode_tag = if mode == sculta_core::RenderMode::Shaded {
+            String::new()
+        } else {
+            format!(" [{}]", mode.as_str())
+        };
         let msg = format!(
-            "OK rendered {w}x{h} {view} preview '{p}' [{:.2}ms]",
+            "OK rendered {w}x{h} {view}{mode_tag} preview '{p}' [{:.2}ms]",
             t0.elapsed().as_secs_f64() * 1000.0
         );
         Ok((msg, Some(bytes)))
@@ -442,10 +458,10 @@ fn export_paths(
     mut lines: Vec<String>,
 ) -> Result<ToolOk, String> {
     let after_eval = !lines.is_empty();
-    let ExportOptions { part, is_scene, size, view } = options;
+    let ExportOptions { part, is_scene, size, view, mode } = options;
     let mut pngs = Vec::new();
     for p in paths {
-        match export_single_path(scene, p, part, is_scene, size, view) {
+        match export_single_path(scene, p, part, is_scene, size, view, mode) {
             Ok((msg, maybe_png)) => {
                 lines.push(msg);
                 if let Some(bytes) = maybe_png {
@@ -475,10 +491,10 @@ fn export_paths(
 
 /// The argument names of each tool, as in `tools_schema()` (a test keeps the two equal).
 const TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
-    ("eval", &["code", "out", "part", "scene", "size", "strict", "view"]),
+    ("eval", &["code", "mode", "out", "part", "scene", "size", "strict", "view"]),
     ("inspect", &["lint", "part", "topic"]),
     ("tx", &["action", "tag"]),
-    ("export", &["part", "path", "paths", "scene", "size", "view"]),
+    ("export", &["mode", "part", "path", "paths", "scene", "size", "view"]),
 ];
 
 /// Refuse an argument the tool does not declare, so a typo (`stirct`) or an option the tool
@@ -1046,15 +1062,24 @@ mod tests {
         let topic_prop = &inspect["inputSchema"]["properties"]["topic"];
         assert_eq!(
             topic_prop["enum"],
-            json!(["deform", "curves", "uv", "normals", "remesh", "scene"])
+            json!(["deform", "curves", "uv", "normals", "remesh", "scene", "stdlib"])
         );
         assert!(topic_prop["description"].as_str().is_some());
 
         let export = tools.iter().find(|t| t["name"] == "export").unwrap();
         assert!(export["inputSchema"]["properties"]["scene"]["description"].as_str().is_some());
         assert!(export["inputSchema"]["properties"]["size"]["description"].as_str().is_some());
+        assert_eq!(
+            export["inputSchema"]["properties"]["mode"]["enum"],
+            json!(["shaded", "section", "wire", "scale"])
+        );
 
         let mut scene = Scene::new();
+        let stdlib = handle_tool_call(&mut scene, "inspect", &json!({ "topic": "stdlib" }));
+        assert!(!stdlib.is_error, "{}", stdlib.text);
+        assert!(stdlib.text.contains("def cbore_hole("), "{}", stdlib.text);
+        assert!(stdlib.text.contains("def heatset_boss("), "{}", stdlib.text);
+        assert!(stdlib.text.contains("def d_shaft("), "{}", stdlib.text);
         let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "a = box(2,2,2)" }));
         assert!(!r.is_error);
 
@@ -1173,7 +1198,7 @@ mod tests {
         assert!(r.is_error, "{}", r.text);
         assert_eq!(
             r.text,
-            "ERR: export: unknown argument 'camera' (valid: part, path, paths, scene, size, view)"
+            "ERR: export: unknown argument 'camera' (valid: mode, part, path, paths, scene, size, view)"
         );
         assert!(!cam.exists());
 
@@ -1181,7 +1206,7 @@ mod tests {
         let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "c = box(1, 1, 1)", "stirct": false }));
         assert_eq!(
             r.text,
-            "ERR: eval: unknown argument 'stirct' (valid: code, out, part, scene, size, strict, view)"
+            "ERR: eval: unknown argument 'stirct' (valid: code, mode, out, part, scene, size, strict, view)"
         );
         assert_eq!(scene.part_names().len(), 1);
         let r = handle_tool_call(&mut scene, "inspect", &json!({ "lnit": true }));

@@ -5312,9 +5312,9 @@ pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
     let at = format!("at ({:.3}, {:.3}, {:.3}) [{bad_count} bad edges", centroid.x, centroid.y, centroid.z);
     if imported_edges {
         let hint = match max_incident {
-            1 => "The imported surface is open. Use | solidify(t) to give it thickness",
-            2 => "Check face winding in the imported mesh. Adjacent faces must traverse shared edges in opposite directions",
-            _ => "Repair edges shared by more than two faces in the imported mesh",
+            1 => "The imported surface is open. Use | repair() to cap holes or | solidify(t) to give it thickness",
+            2 => "Check face winding in the imported mesh or run | repair() to unify orientation",
+            _ => "Run | repair() to prune non-manifold edges shared by more than two faces",
         };
         return Some(match plane {
             Some((axis, coord)) => format!("{at}, coplanar at {axis}={coord:.3}]. {hint}"),
@@ -5750,7 +5750,17 @@ fn boolean_op_unchecked_core(
     };
     let mut detached_fallback: Option<(PolyMesh, Provenance)> = None;
     let reporting = TOOL_NUDGES.with(|n| n.borrow().is_some());
-    let nudge = |bp: &PolyMesh, k, kind| reporting.then(|| ToolNudge::new(b_ref, bp, norm, op_id, k, kind));
+    // Compute exact failing-edge centroid & coplanar fix hint lazily ONLY if reporting is active.
+    let failure_diag = if reporting {
+        extract_boolean_failure_hint(a, b, op, (!res.faces.is_empty()).then_some(&res), norm)
+    } else {
+        BooleanFailureHint::default()
+    };
+    let nudge = |bp: &PolyMesh, k, kind| {
+        reporting.then(|| {
+            ToolNudge::with_diag(b_ref, bp, norm, op_id, k, kind, Some(op), failure_diag)
+        })
+    };
     let mut bp = b_ref.clone();
     if try_local {
         for k in 0..TOOL_PERTURBATIONS.len() {
@@ -5931,16 +5941,34 @@ pub struct ToolNudge {
     /// Largest measured working-space tool vertex displacement converted to model units.
     /// None means the measurement was nonfinite or otherwise unavailable.
     pub displacement: Option<f64>,
+    /// Approximate model-space centroid `(x, y, z)` of the failing/grazing seam before perturbation.
+    pub failure_centroid: Option<[f64; 3]>,
+    /// Detected coplanar axis & model-space coordinate (e.g. `('z', 0.2)`) when operands share a plane.
+    pub coplanar_plane: Option<(char, f64)>,
+    /// Recommended cutter extension or overlap increase in model units to clear the grazing seam.
+    pub suggested_delta: Option<f64>,
+    /// Boolean operation kind that triggered the perturbation retry.
+    pub op: Option<BoolOp>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BooleanFailureHint {
+    centroid: Option<[f64; 3]>,
+    plane: Option<(char, f64)>,
+    delta: Option<f64>,
 }
 
 impl ToolNudge {
-    fn new(
+    #[expect(clippy::too_many_arguments, reason = "internal constructor packing boolean failure diagnostics into Copy ToolNudge")]
+    fn with_diag(
         b: &PolyMesh,
         bp: &PolyMesh,
         norm: Option<(f64, Vec3)>,
         op_id: u32,
         attempt: usize,
         kind: ToolNudgeKind,
+        op: Option<BoolOp>,
+        diag: BooleanFailureHint,
     ) -> Self {
         let displacement = nudge_distance(b, bp, norm);
         Self {
@@ -5948,7 +5976,132 @@ impl ToolNudge {
             attempt,
             kind,
             displacement,
+            failure_centroid: diag.centroid,
+            coplanar_plane: diag.plane,
+            suggested_delta: diag.delta,
+            op,
         }
+    }
+}
+
+/// Extract model-space `(centroid, coplanar_plane, suggested_delta)` for a grazing/coplanar boolean
+/// that fell back to perturbation retry. Only called when nudge reporting is active.
+fn extract_boolean_failure_hint(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    _op: BoolOp,
+    failed_res: Option<&PolyMesh>,
+    norm: Option<(f64, Vec3)>,
+) -> BooleanFailureHint {
+    let to_model = |p: Vec3| -> Vec3 {
+        match norm {
+            Some((scale, center)) => p * scale + center,
+            None => p,
+        }
+    };
+    let (bb_a, bb_b) = (a.aabb(), b.aabb());
+    if !bb_a.is_valid() || !bb_b.is_valid() {
+        return BooleanFailureHint::default();
+    }
+    let ext = bb_a.max.max(bb_b.max) - bb_a.min.min(bb_b.min);
+    let scale = ext.x.max(ext.y).max(ext.z).max(1e-9);
+    let plane_tol = 1e-4 * scale;
+    let delta = (0.02 * scale).clamp(1e-3, 1.0);
+
+    // 1. Prefer exact centroid & plane of bad edges from the failed unperturbed pass.
+    let mut centroid: Option<Vec3> = None;
+    let mut plane: Option<(char, f64)> = None;
+    if let Some(mesh) = failed_res {
+        let mut half_edges: Vec<(u32, u32, i8)> = Vec::with_capacity(mesh.faces.len() * 3);
+        for f in &mesh.faces {
+            let n = f.verts.len();
+            for i in 0..n {
+                let u = f.verts[i];
+                let v = f.verts[(i + 1) % n];
+                if u == v || u >= mesh.verts.len() || v >= mesh.verts.len() {
+                    continue;
+                }
+                if u < v {
+                    half_edges.push((u as u32, v as u32, 1));
+                } else {
+                    half_edges.push((v as u32, u as u32, -1));
+                }
+            }
+        }
+        half_edges.sort_unstable_by_key(|&(u, v, _)| (u, v));
+        let mut sum = Vec3::ZERO;
+        let mut bad_bb = Aabb::empty();
+        let mut bad_count = 0usize;
+        let mut i = 0;
+        let m = half_edges.len();
+        while i < m {
+            let (u, v, _) = half_edges[i];
+            let mut j = i + 1;
+            let mut dir_sum: i32 = half_edges[i].2 as i32;
+            while j < m && half_edges[j].0 == u && half_edges[j].1 == v {
+                dir_sum += half_edges[j].2 as i32;
+                j += 1;
+            }
+            if j - i != 2 || dir_sum != 0 {
+                let pu = to_model(mesh.verts[u as usize]);
+                let pv = to_model(mesh.verts[v as usize]);
+                if pu.is_finite() && pv.is_finite() {
+                    sum += (pu + pv) * 0.5;
+                    bad_bb.include(pu);
+                    bad_bb.include(pv);
+                    bad_count += 1;
+                }
+            }
+            i = j;
+        }
+        if bad_count > 0 && bad_bb.is_valid() {
+            let c = sum * (1.0 / bad_count as f64);
+            centroid = Some(c);
+            let span = bad_bb.size();
+            if span.z <= plane_tol && (span.x > plane_tol || span.y > plane_tol) {
+                plane = Some(('z', c.z));
+            } else if span.x <= plane_tol && (span.y > plane_tol || span.z > plane_tol) {
+                plane = Some(('x', c.x));
+            } else if span.y <= plane_tol && (span.x > plane_tol || span.z > plane_tol) {
+                plane = Some(('y', c.y));
+            }
+        }
+    }
+
+    // 2. Fall back to operand overlap center & coplanar bounding planes (covers localized retries).
+    if plane.is_none() {
+        let axes = ['x', 'y', 'z'];
+        let a_min = [bb_a.min.x, bb_a.min.y, bb_a.min.z];
+        let a_max = [bb_a.max.x, bb_a.max.y, bb_a.max.z];
+        let b_min = [bb_b.min.x, bb_b.min.y, bb_b.min.z];
+        let b_max = [bb_b.max.x, bb_b.max.y, bb_b.max.z];
+        for k in 0..3 {
+            if (a_min[k] - b_min[k]).abs() <= plane_tol || (a_min[k] - b_max[k]).abs() <= plane_tol {
+                plane = Some((axes[k], a_min[k]));
+                break;
+            }
+            if (a_max[k] - b_max[k]).abs() <= plane_tol || (a_max[k] - b_min[k]).abs() <= plane_tol {
+                plane = Some((axes[k], a_max[k]));
+                break;
+            }
+        }
+    }
+    if centroid.is_none() {
+        let ov_min = bb_a.min.max(bb_b.min);
+        let ov_max = bb_a.max.min(bb_b.max);
+        let c = Vec3::new(
+            0.5 * (ov_min.x.min(ov_max.x) + ov_min.x.max(ov_max.x)),
+            0.5 * (ov_min.y.min(ov_max.y) + ov_min.y.max(ov_max.y)),
+            0.5 * (ov_min.z.min(ov_max.z) + ov_min.z.max(ov_max.z)),
+        );
+        if c.is_finite() {
+            centroid = Some(c);
+        }
+    }
+    BooleanFailureHint {
+        centroid: centroid.map(|c| [c.x, c.y, c.z]),
+        plane,
+        delta: Some(delta),
     }
 }
 
@@ -6012,6 +6165,30 @@ pub fn tool_nudge_warning(events: &[ToolNudge]) -> Option<String> {
     );
     if suppressed > 0 {
         message.push_str(&format!(" (thin-result suppressions={suppressed})"));
+    }
+    if let Some(ev) = events
+        .iter()
+        .find(|e| e.kind.perturbs_result() && (e.failure_centroid.is_some() || e.coplanar_plane.is_some()))
+    {
+        if let Some([x, y, z]) = ev.failure_centroid {
+            message.push_str(&format!(" Failing seam near ({x:.3}, {y:.3}, {z:.3})"));
+        }
+        let delta = ev.suggested_delta.unwrap_or(0.02);
+        let action = match ev.op {
+            Some(BoolOp::Difference) => "extend cutter past",
+            Some(BoolOp::Union) => "increase overlap past",
+            Some(BoolOp::Intersect) => "widen overlap past",
+            None => "extend cutter/overlap past",
+        };
+        if let Some((ax, coord)) = ev.coplanar_plane {
+            message.push_str(&format!(
+                " [coplanar at {ax}={coord:.3}; fix: {action} {ax}={coord:.3} by +{delta:.3}]"
+            ));
+        } else if ev.failure_centroid.is_some() {
+            message.push_str(&format!(
+                " [fix: {action} grazing seam by +{delta:.3} or offset seam slightly]"
+            ));
+        }
     }
     Some(message)
 }
@@ -7607,6 +7784,10 @@ mod tests {
             attempt: 0,
             kind: ToolNudgeKind::ThinResultSuppressed,
             displacement: Some(0.25),
+            failure_centroid: None,
+            coplanar_plane: None,
+            suggested_delta: None,
+            op: None,
         };
         let (_, outer) = with_tool_nudge_report(|| {
             record_tool_nudge(event);

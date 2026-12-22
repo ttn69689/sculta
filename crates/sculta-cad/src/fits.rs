@@ -103,6 +103,7 @@ fn parse_and_eval_band(nominal_mm: f64, spec: &str, expect_hole: bool) -> Result
         )));
     }
 
+    let step = iso_step_index(nominal_mm);
     let it_um = iso_it_width_um(nominal_mm, grade);
     let d_geom = iso_step_geom_mean(nominal_mm);
 
@@ -119,7 +120,14 @@ fn parse_and_eval_band(nominal_mm: f64, spec: &str, expect_hole: bool) -> Result
                 (ei, ei + it_um)
             }
             "K" => {
-                let es = 0.0;
+                // ISO 286-1:2010 §4.3.2.5 / Table 3: for grades <= IT8 and nominal > 3 mm,
+                // ES = -ei_k + Δ where Δ = IT_n - IT_{n-1}; otherwise ES = 0.
+                let es = if grade <= 8 && step > 0 {
+                    let delta = it_um - iso_it_width_um(nominal_mm, grade - 1);
+                    -ISO_SHAFT_K_EI_UM[step] + delta
+                } else {
+                    0.0
+                };
                 (es - it_um, es)
             }
             other => {
@@ -149,7 +157,12 @@ fn parse_and_eval_band(nominal_mm: f64, spec: &str, expect_hole: bool) -> Result
                 (es - it_um, es)
             }
             "k" => {
-                let ei = (0.6 * d_geom.cbrt()).round().max(1.0);
+                // ISO 286-1:2010 Table 2: tabulated ei for IT4..=IT7, 0 for coarser grades.
+                let ei = if grade <= 7 {
+                    ISO_SHAFT_K_EI_UM[step]
+                } else {
+                    0.0
+                };
                 (ei, ei + it_um)
             }
             "m" => {
@@ -188,46 +201,64 @@ fn parse_and_eval_band(nominal_mm: f64, spec: &str, expect_hole: bool) -> Result
     })
 }
 
-/// ISO 286 nominal diameter step geometric mean `D = sqrt(D1 * D2)` (mm).
-fn iso_step_geom_mean(d: f64) -> f64 {
-    const STEPS: [(f64, f64); 13] = [
-        (1.0, 3.0),
-        (3.0, 6.0),
-        (6.0, 10.0),
-        (10.0, 18.0),
-        (18.0, 30.0),
-        (30.0, 50.0),
-        (50.0, 80.0),
-        (80.0, 120.0),
-        (120.0, 180.0),
-        (180.0, 250.0),
-        (250.0, 315.0),
-        (315.0, 400.0),
-        (400.0, 500.0),
-    ];
-    for (lo, hi) in STEPS {
+const ISO_SIZE_STEPS: [(f64, f64); 13] = [
+    (1.0, 3.0),
+    (3.0, 6.0),
+    (6.0, 10.0),
+    (10.0, 18.0),
+    (18.0, 30.0),
+    (30.0, 50.0),
+    (50.0, 80.0),
+    (80.0, 120.0),
+    (120.0, 180.0),
+    (180.0, 250.0),
+    (250.0, 315.0),
+    (315.0, 400.0),
+    (400.0, 500.0),
+];
+
+/// ISO 286-1:2010 Table 1 standard tolerance grades `IT4..=IT11` (µm) for `1..=500` mm.
+const ISO_IT_TABLE_UM: [[f64; 8]; 13] = [
+    [3.0, 4.0, 6.0, 10.0, 14.0, 25.0, 40.0, 60.0],
+    [4.0, 5.0, 8.0, 12.0, 18.0, 30.0, 48.0, 75.0],
+    [4.0, 6.0, 9.0, 15.0, 22.0, 36.0, 58.0, 90.0],
+    [5.0, 8.0, 11.0, 18.0, 27.0, 43.0, 70.0, 110.0],
+    [6.0, 9.0, 13.0, 21.0, 33.0, 52.0, 84.0, 130.0],
+    [7.0, 11.0, 16.0, 25.0, 39.0, 62.0, 100.0, 160.0],
+    [8.0, 13.0, 19.0, 30.0, 46.0, 74.0, 120.0, 190.0],
+    [10.0, 15.0, 22.0, 35.0, 54.0, 87.0, 140.0, 220.0],
+    [12.0, 18.0, 25.0, 40.0, 63.0, 100.0, 160.0, 250.0],
+    [14.0, 20.0, 29.0, 46.0, 72.0, 115.0, 185.0, 290.0],
+    [16.0, 23.0, 32.0, 52.0, 81.0, 130.0, 210.0, 320.0],
+    [18.0, 25.0, 36.0, 57.0, 89.0, 140.0, 230.0, 360.0],
+    [20.0, 27.0, 40.0, 63.0, 97.0, 155.0, 250.0, 400.0],
+];
+
+/// ISO 286-1:2010 Table 2 shaft `k` lower deviation `ei` (µm) for grades `IT4..=IT7`.
+const ISO_SHAFT_K_EI_UM: [f64; 13] = [
+    0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0, 5.0,
+];
+
+fn iso_step_index(d: f64) -> usize {
+    for (idx, &(_, hi)) in ISO_SIZE_STEPS.iter().enumerate() {
         if d <= hi {
-            return (lo * hi).sqrt();
+            return idx;
         }
     }
-    (400.0 * 500.0_f64).sqrt()
+    ISO_SIZE_STEPS.len() - 1
 }
 
-/// ISO 286 standard tolerance width `IT_n` in micrometres (`i = 0.45 * D^(1/3) + 0.001 * D`).
+/// ISO 286 nominal diameter step geometric mean `D = sqrt(D1 * D2)` (mm).
+fn iso_step_geom_mean(d: f64) -> f64 {
+    let (lo, hi) = ISO_SIZE_STEPS[iso_step_index(d)];
+    (lo * hi).sqrt()
+}
+
+/// ISO 286-1 Table 1 standard tolerance width `IT_n` in micrometres (`IT4..=IT11`).
 fn iso_it_width_um(nominal_mm: f64, grade: u8) -> f64 {
-    let d = iso_step_geom_mean(nominal_mm);
-    let i = 0.45 * d.cbrt() + 0.001 * d;
-    let factor = match grade {
-        5 => 7.0,
-        6 => 10.0,
-        7 => 16.0,
-        8 => 25.0,
-        9 => 40.0,
-        10 => 64.0,
-        11 => 100.0,
-        _ => 16.0,
-    };
-    (factor * i).round()
+    let step = iso_step_index(nominal_mm);
+    let col = usize::from(grade.saturating_sub(4)).min(ISO_IT_TABLE_UM[0].len() - 1);
+    ISO_IT_TABLE_UM[step][col]
 }
 
 #[inline]

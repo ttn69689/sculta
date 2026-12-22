@@ -707,6 +707,81 @@ pub unsafe extern "C" fn sculta_session_export_view_png(
 
 /// Render a named PNG with optional transparent background and view annotations.
 ///
+/// Render a named view with explicit background, label, and diagnostic mode (`shaded|section|wire|scale`).
+///
+/// # Safety
+///
+/// The pointer and length pairs must be readable as in `sculta_session_export_view_png`.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_export_view_png_mode(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    size: u32,
+    view_ptr: *const u8,
+    view_len: usize,
+    mode_ptr: *const u8,
+    mode_len: usize,
+    is_scene: u32,
+    transparent: u32,
+    hide_labels: u32,
+    mark_rendered: u32,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for pointer/length pairs.
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    // SAFETY: Caller upholds the `# Safety` contract for pointer/length pairs.
+    let view = match unsafe { read_utf8(view_ptr, view_len) } {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        Ok(_) => "quad".to_string(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    // SAFETY: Caller upholds the `# Safety` contract for pointer/length pairs.
+    let mode_raw = match unsafe { read_utf8(mode_ptr, mode_len) } {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        Ok(_) => "shaded".to_string(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let mode = match sculta_core::RenderMode::parse(&mode_raw) {
+        Ok(m) => m,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let sz = if size == 0 { 512 } else { size as usize };
+        let mesh = if is_scene != 0 {
+            scene.merged_scene_mesh()
+        } else {
+            scene.merged_mesh(part_opt.as_deref())
+        };
+        let options = sculta_core::render::PreviewOptions {
+            transparent: transparent != 0,
+            hide_labels: hide_labels != 0,
+            mode,
+            unit_label: Some(scene.unit.symbol()),
+        };
+        let res = mesh.and_then(|m| {
+            sculta_core::render::render_view_png_with_options(&m, sz, &view, options)
+                .map_err(sculta_core::SceneError::OpFailed)
+        });
+        match res {
+            Ok(bytes) => {
+                if mark_rendered != 0 {
+                    scene.mark_rendered();
+                }
+                s.set_ok_bytes(bytes)
+            }
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
 /// # Safety
 ///
 /// The pointer and length pairs must be readable as in `sculta_session_export_view_png`.
@@ -749,6 +824,8 @@ pub unsafe extern "C" fn sculta_session_export_view_png_opts(
         let options = sculta_core::render::PreviewOptions {
             transparent: transparent != 0,
             hide_labels: hide_labels != 0,
+            unit_label: Some(scene.unit.symbol()),
+            ..Default::default()
         };
         let res = mesh.and_then(|m| {
             sculta_core::render::render_view_png_with_options(&m, sz, &view, options)
