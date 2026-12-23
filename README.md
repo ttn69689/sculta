@@ -46,6 +46,8 @@ EOF
 
 ### Option 2 — Build Native Rust Binary (~1.7–1.8 MB)
 
+Requires Rust 1.82+ (for `mise` users, run `mise trust && mise install` first):
+
 ```bash
 git clone https://github.com/wrong-nebula/sculta.git
 cd sculta
@@ -74,7 +76,7 @@ Sculta is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**,
   Run `curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/docs/agent-setup.md`, read all of it, and set up Sculta for me.
   ```
 - **Agent setup runbook:** [`docs/agent-setup.md`](docs/agent-setup.md)
-- **LLM Agent Skill:** [`SKILL.md`](SKILL.md)
+- **LLM Agent Skill:** [`skills/sculta/SKILL.md`](skills/sculta/SKILL.md) (`npx skills add wrong-nebula/sculta`)
 - **Machine-readable index:** [`llms.txt`](llms.txt)
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
 - **Export an assembly:** [Keep two named parts in one GLB with the CLI or MCP](AGENTS.md#export-two-named-parts-in-one-glb).

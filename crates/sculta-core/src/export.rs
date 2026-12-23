@@ -687,6 +687,15 @@ fn compute_group_tangents(
 /// strictly unit-length normals for compact, engine-clean glTF 2.0 export.
 /// Positions are scaled by `scale` (`unit.meters_per_unit()`) to glTF metres.
 fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbPrim> {
+    pack_glb_primitives_with_mode(mesh, yup, scale, false)
+}
+
+fn pack_glb_primitives_with_mode(
+    mesh: &PolyMesh,
+    yup: bool,
+    scale: f64,
+    by_corner: bool,
+) -> Vec<PackedGlbPrim> {
     let pos_quant = 1e6 / scale.clamp(1e-12, 1.0);
     let conv = |p: Vec3| -> [f32; 3] {
         if yup {
@@ -715,14 +724,19 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
     };
     let mut group_has_uvs = vec![force_tangents; num_groups];
     let mut group_has_colors = vec![false; num_groups];
-    let mut group_face_counts = vec![0usize; num_groups];
+    let mut group_tri_counts = vec![0usize; num_groups];
+    let mut group_quad_counts = vec![0usize; num_groups];
+    let has_surfaces = !mesh.surfaces.is_empty();
     for f in &mesh.faces {
         let gid = if has_mats {
             (f.mat_id as usize).min(num_groups - 1)
         } else {
             0
         };
-        group_face_counts[gid] += 1;
+        group_tri_counts[gid] += f.verts.len().saturating_sub(2);
+        if f.verts.len() == 4 {
+            group_quad_counts[gid] += 1;
+        }
         if !f.uvs.is_empty() && f.uvs.len() == f.verts.len() {
             group_has_uvs[gid] = true;
         }
@@ -775,8 +789,17 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
     }
 
     impl GroupBuilder {
-        fn with_face_hint(nf: usize, has_uvs: bool, has_cols: bool) -> Self {
-            let v_est = nf * 4;
+        fn with_counts(
+            n_tris: usize,
+            n_quads: usize,
+            mesh_verts: usize,
+            has_uvs: bool,
+            has_cols: bool,
+            has_surfaces: bool,
+        ) -> Self {
+            // Right-size reservations from actual triangle/vertex counts instead of `4 * faces`,
+            // avoiding ~2 GiB of empty weld-table/key capacity on multi-million-triangle meshes (#820).
+            let v_est = (n_tris / 2 + 2).min(mesh_verts.max(1)).max(4);
             let cap = (v_est * 2).next_power_of_two().max(64);
             Self {
                 positions: Vec::with_capacity(v_est),
@@ -791,9 +814,13 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                 } else {
                     Vec::new()
                 },
-                indices: Vec::with_capacity(nf * 6),
-                tri_surfaces: Vec::with_capacity(nf * 2),
-                quad_tri_starts: Vec::with_capacity(nf),
+                indices: Vec::with_capacity(n_tris * 3),
+                tri_surfaces: if has_surfaces {
+                    Vec::with_capacity(n_tris)
+                } else {
+                    Vec::new()
+                },
+                quad_tri_starts: Vec::with_capacity(n_quads),
                 bmin: [f32::INFINITY; 3],
                 bmax: [f32::NEG_INFINITY; 3],
                 keys: Vec::with_capacity(v_est),
@@ -820,10 +847,13 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
 
     let mut groups: Vec<GroupBuilder> = (0..num_groups)
         .map(|gid| {
-            GroupBuilder::with_face_hint(
-                group_face_counts[gid],
+            GroupBuilder::with_counts(
+                group_tri_counts[gid],
+                group_quad_counts[gid],
+                mesh.verts.len(),
                 group_has_uvs[gid],
                 group_has_colors[gid],
+                has_surfaces,
             )
         })
         .collect();
@@ -932,12 +962,17 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                     None => [0, 0],
                 };
                 let col_key = col_opt.unwrap_or([0, 0, 0, 0]);
-                let key = (
+                let pos_key = if by_corner {
+                    [fi as i64, ci as i64, 0]
+                } else {
                     [
                         (p[0] as f64 * pos_quant).round() as i64,
                         (p[1] as f64 * pos_quant).round() as i64,
                         (p[2] as f64 * pos_quant).round() as i64,
-                    ],
+                    ]
+                };
+                let key = (
+                    pos_key,
                     [
                         (n[0] as f64 * 1e4).round() as i64,
                         (n[1] as f64 * 1e4).round() as i64,
@@ -979,7 +1014,9 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
             }
             if tri_idx[0] != tri_idx[1] && tri_idx[1] != tri_idx[2] && tri_idx[2] != tri_idx[0] {
                 grp.indices.extend_from_slice(&tri_idx);
-                grp.tri_surfaces.push(face_surf);
+                if has_surfaces {
+                    grp.tri_surfaces.push(face_surf);
+                }
                 emitted_for_face += 1;
             }
         }
@@ -1013,6 +1050,128 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
             }
         })
         .collect()
+}
+
+/// Indexed triangle buffer for direct GPU/viewer upload (positions in mesh vertex order +
+/// triangulated `u32` triangle indices, #820).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexedTriangles {
+    /// Interleaved `x, y, z` vertex positions (`3 * vertex_count` elements).
+    pub positions: Vec<f32>,
+    /// Triangle corner vertex indices (`3 * triangle_count` elements).
+    pub indices: Vec<u32>,
+}
+
+/// Export `mesh` as indexed triangles in its own vertex order with `map_pos` applied in `f64`
+/// before narrowing to `f32` (e.g. to center/normalize large world coordinates for WebGL/WebGPU, #820).
+pub fn export_indexed_triangles_mapped(
+    mesh: &PolyMesh,
+    mut map_pos: impl FnMut(Vec3) -> Vec3,
+) -> IndexedTriangles {
+    let nv = mesh.verts.len();
+    let n_tris: usize = mesh
+        .faces
+        .iter()
+        .map(|f| f.verts.len().saturating_sub(2))
+        .sum();
+    let mut positions = Vec::with_capacity(nv * 3);
+    for &p in &mesh.verts {
+        let q = map_pos(p);
+        positions.push(q.x as f32);
+        positions.push(q.y as f32);
+        positions.push(q.z as f32);
+    }
+    let mut indices = Vec::with_capacity(n_tris * 3);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let fv = &f.verts;
+        if fv.len() == 3 {
+            let (a, b, c) = (fv[0], fv[1], fv[2]);
+            if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                indices.push(a as u32);
+                indices.push(b as u32);
+                indices.push(c as u32);
+            }
+        } else if fv.len() > 3 {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                    indices.push(a as u32);
+                    indices.push(b as u32);
+                    indices.push(c as u32);
+                }
+            }
+        }
+    }
+    IndexedTriangles { positions, indices }
+}
+
+/// Export `mesh` as indexed triangles in its own vertex order (`f32` positions + `u32` indices, #820).
+pub fn export_indexed_triangles(mesh: &PolyMesh) -> IndexedTriangles {
+    export_indexed_triangles_mapped(mesh, |p| p)
+}
+
+/// Pack `mesh` into one exact-size little-endian byte buffer for zero-overhead WASM/viewer transfer (#820):
+/// `[vertex_count: u32, index_count: u32, positions: [f32; vertex_count * 3], indices: [u32; index_count]]`.
+pub fn write_indexed_triangles_bytes(
+    mesh: &PolyMesh,
+    mut map_pos: impl FnMut(Vec3) -> Vec3,
+) -> Result<Vec<u8>, String> {
+    let nv = mesh.verts.len();
+    if nv > u32::MAX as usize {
+        return Err(format!("mesh has {nv} vertices, exceeding u32 index limit"));
+    }
+    let mut n_tris = 0usize;
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let fv = &f.verts;
+        if fv.len() == 3 {
+            let (a, b, c) = (fv[0], fv[1], fv[2]);
+            if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                n_tris += 1;
+            }
+        } else if fv.len() > 3 {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                    n_tris += 1;
+                }
+            }
+        }
+    }
+    let index_count = n_tris
+        .checked_mul(3)
+        .filter(|&c| c <= u32::MAX as usize)
+        .ok_or_else(|| "mesh triangle index count exceeds u32".to_string())?;
+    let total_bytes = 8usize
+        .checked_add(nv.saturating_mul(12))
+        .and_then(|b| b.checked_add(index_count.saturating_mul(4)))
+        .ok_or_else(|| "indexed triangles byte size overflow".to_string())?;
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&(nv as u32).to_le_bytes());
+    out.extend_from_slice(&(index_count as u32).to_le_bytes());
+    for &p in &mesh.verts {
+        let q = map_pos(p);
+        out.extend_from_slice(&(q.x as f32).to_le_bytes());
+        out.extend_from_slice(&(q.y as f32).to_le_bytes());
+        out.extend_from_slice(&(q.z as f32).to_le_bytes());
+    }
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let fv = &f.verts;
+        if fv.len() == 3 {
+            let (a, b, c) = (fv[0], fv[1], fv[2]);
+            if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                out.extend_from_slice(&(a as u32).to_le_bytes());
+                out.extend_from_slice(&(b as u32).to_le_bytes());
+                out.extend_from_slice(&(c as u32).to_le_bytes());
+            }
+        } else if fv.len() > 3 {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                    out.extend_from_slice(&(a as u32).to_le_bytes());
+                    out.extend_from_slice(&(b as u32).to_le_bytes());
+                    out.extend_from_slice(&(c as u32).to_le_bytes());
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O),
@@ -1477,7 +1636,7 @@ pub(crate) fn write_grouped_scene_glb(
     for (pi, arc_mesh) in prototypes.iter().enumerate() {
         let mesh = arc_mesh.as_ref();
         let has_mats = !mesh.materials.is_empty();
-        let packed = pack_glb_primitives(mesh, opts.yup, k);
+        let packed = pack_glb_primitives_with_mode(mesh, opts.yup, k, opts.by_corner);
         if packed.is_empty() {
             continue;
         }
@@ -2036,24 +2195,147 @@ fn write_named_glb(
     w.flush().map_err(|e| e.to_string())
 }
 
-pub fn write_obj_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(mesh.verts.len() * 32 + mesh.faces.len() * 20);
-    writeln!(out, "# Exported by sculta-core 0.4").map_err(|e| e.to_string())?;
+/// Write one OBJ object's `v`, optional `vt`, `vn`, and `f` records using the same smoothing
+/// angle and corner-normal policy as GLB export (#897).
+fn write_obj_mesh_records(
+    out: &mut Vec<u8>,
+    mesh: &PolyMesh,
+    yup: bool,
+    v_offset: &mut usize,
+    vt_offset: &mut usize,
+    vn_offset: &mut usize,
+) -> Result<(), String> {
+    let base_v = *v_offset;
     for v in &mesh.verts {
-        writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
+        let (x, y, z) = if yup { (v.x, v.z, -v.y) } else { (v.x, v.y, v.z) };
+        writeln!(out, "v {x:.6} {y:.6} {z:.6}").map_err(|e| e.to_string())?;
     }
-    for face in &mesh.faces {
+    *v_offset += mesh.verts.len();
+
+    let has_uvs = mesh
+        .faces
+        .iter()
+        .any(|f| !f.uvs.is_empty() && f.uvs.len() == f.verts.len());
+
+    let mut vt_map: std::collections::HashMap<[i64; 2], usize> = std::collections::HashMap::new();
+    let mut vt_list: Vec<[f32; 2]> = Vec::new();
+    let mut face_vt_idx: Vec<Vec<usize>> = Vec::new();
+    if has_uvs {
+        face_vt_idx.reserve(mesh.faces.len());
+        for f in &mesh.faces {
+            let mut row = Vec::with_capacity(f.verts.len());
+            let use_f_uv = f.uvs.len() == f.verts.len();
+            for ci in 0..f.verts.len() {
+                let uv = if use_f_uv {
+                    let u = f.uvs.get(ci).copied().unwrap_or([0.0, 0.0]);
+                    [
+                        if u[0].is_finite() { u[0] } else { 0.0 },
+                        if u[1].is_finite() { u[1] } else { 0.0 },
+                    ]
+                } else {
+                    [0.0, 0.0]
+                };
+                let key = [
+                    (f64::from(uv[0]) * 1e6).round() as i64,
+                    (f64::from(uv[1]) * 1e6).round() as i64,
+                ];
+                let idx = *vt_map.entry(key).or_insert_with(|| {
+                    let id = vt_list.len();
+                    vt_list.push(uv);
+                    id
+                });
+                row.push(idx);
+            }
+            face_vt_idx.push(row);
+        }
+        for uv in &vt_list {
+            writeln!(out, "vt {:.6} {:.6}", uv[0], uv[1]).map_err(|e| e.to_string())?;
+        }
+    }
+    let base_vt = *vt_offset;
+    *vt_offset += vt_list.len();
+
+    let (corner_nrms, corner_offs) = mesh.compute_corner_normals_flat();
+    let mut vn_map: std::collections::HashMap<[i64; 3], usize> = std::collections::HashMap::new();
+    let mut vn_list: Vec<[f64; 3]> = Vec::new();
+    let mut face_vn_idx: Vec<Vec<usize>> = Vec::with_capacity(mesh.faces.len());
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let mut row = Vec::with_capacity(f.verts.len());
+        let off = corner_offs[fi];
+        let fnrm_fallback = mesh.face_normal(fi);
+        for ci in 0..f.verts.len() {
+            let raw = corner_nrms[off + ci];
+            let n = if raw.len_sq() > 1e-18 {
+                raw.normalized()
+            } else if fnrm_fallback.len_sq() > 1e-18 {
+                fnrm_fallback.normalized()
+            } else {
+                Vec3::Z
+            };
+            let (nx, ny, nz) = if yup { (n.x, n.z, -n.y) } else { (n.x, n.y, n.z) };
+            let key = [
+                (nx * 1e5).round() as i64,
+                (ny * 1e5).round() as i64,
+                (nz * 1e5).round() as i64,
+            ];
+            let idx = *vn_map.entry(key).or_insert_with(|| {
+                let id = vn_list.len();
+                vn_list.push([nx, ny, nz]);
+                id
+            });
+            row.push(idx);
+        }
+        face_vn_idx.push(row);
+    }
+    for &[nx, ny, nz] in &vn_list {
+        writeln!(out, "vn {nx:.6} {ny:.6} {nz:.6}").map_err(|e| e.to_string())?;
+    }
+    let base_vn = *vn_offset;
+    *vn_offset += vn_list.len();
+
+    for (fi, face) in mesh.faces.iter().enumerate() {
         write!(out, "f").map_err(|e| e.to_string())?;
-        for &vi in &face.verts {
-            write!(out, " {}", vi + 1).map_err(|e| e.to_string())?;
+        for (ci, &vi) in face.verts.iter().enumerate() {
+            let v1 = base_v + vi + 1;
+            let vn1 = base_vn + face_vn_idx[fi][ci] + 1;
+            if has_uvs {
+                let vt1 = base_vt + face_vt_idx[fi][ci] + 1;
+                write!(out, " {v1}/{vt1}/{vn1}").map_err(|e| e.to_string())?;
+            } else {
+                write!(out, " {v1}//{vn1}").map_err(|e| e.to_string())?;
+            }
         }
         writeln!(out).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+pub fn write_obj_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
+    write_obj_bytes_with_yup(mesh, false)
+}
+
+/// Export a single mesh to Wavefront `.obj` bytes with an explicit up-axis convention
+/// (`yup = false` writes Z-up with `# up: Z`; `yup = true` converts `(x,y,z) -> (x,z,-y)` with `# up: Y`),
+/// including corner normals (`vn`) and optional UVs (`vt`).
+pub fn write_obj_bytes_with_yup(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(mesh.verts.len() * 64 + mesh.faces.len() * 32 + 64);
+    writeln!(out, "# Exported by sculta-core 0.4").map_err(|e| e.to_string())?;
+    writeln!(out, "# up: {}", if yup { "Y" } else { "Z" }).map_err(|e| e.to_string())?;
+    let (mut v_off, mut vt_off, mut vn_off) = (0usize, 0usize, 0usize);
+    write_obj_mesh_records(&mut out, mesh, yup, &mut v_off, &mut vt_off, &mut vn_off)?;
     Ok(out)
 }
 
 /// Export a multi-object named scene to Wavefront `.obj` bytes with `o <name>` object groups.
 pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, String> {
+    write_scene_obj_bytes_with_yup(parts, false)
+}
+
+/// Export a multi-object named scene to Wavefront `.obj` bytes with an explicit up-axis convention.
+pub fn write_scene_obj_bytes_with_yup(
+    parts: &[(&str, &PolyMesh)],
+    yup: bool,
+) -> Result<Vec<u8>, String> {
     if parts.is_empty() {
         return Err("cannot export empty scene to OBJ".into());
     }
@@ -2062,10 +2344,11 @@ pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, Str
     if total_v == 0 || total_f == 0 {
         return Err("scene had no non-empty meshes to export".into());
     }
-    let mut out = Vec::with_capacity(total_v * 32 + total_f * 20 + parts.len() * 24);
+    let mut out = Vec::with_capacity(total_v * 64 + total_f * 32 + parts.len() * 24 + 64);
     writeln!(out, "# Exported by sculta-core 0.4 (multi-object scene)")
         .map_err(|e| e.to_string())?;
-    let mut v_offset = 0usize;
+    writeln!(out, "# up: {}", if yup { "Y" } else { "Z" }).map_err(|e| e.to_string())?;
+    let (mut v_offset, mut vt_offset, mut vn_offset) = (0usize, 0usize, 0usize);
     for &(name, mesh) in parts {
         if mesh.verts.is_empty() || mesh.faces.is_empty() {
             continue;
@@ -2084,17 +2367,14 @@ pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, Str
             }
         )
         .map_err(|e| e.to_string())?;
-        for v in &mesh.verts {
-            writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
-        }
-        for face in &mesh.faces {
-            write!(out, "f").map_err(|e| e.to_string())?;
-            for &vi in &face.verts {
-                write!(out, " {}", v_offset + vi + 1).map_err(|e| e.to_string())?;
-            }
-            writeln!(out).map_err(|e| e.to_string())?;
-        }
-        v_offset += mesh.verts.len();
+        write_obj_mesh_records(
+            &mut out,
+            mesh,
+            yup,
+            &mut v_offset,
+            &mut vt_offset,
+            &mut vn_offset,
+        )?;
     }
     Ok(out)
 }
@@ -2475,10 +2755,11 @@ fn append_step_solids(
         let saved_id = *next_id;
         let mut lifted = Vec::with_capacity(shells.len());
         let mut all_ok = true;
-        for sh in &shells {
+        for (idx, sh) in shells.iter().enumerate() {
             let sub = extract_shell_submesh(mesh, &sh.faces);
+            let shell_name = format!("{solid_name}_{idx}");
             if let Some(info) =
-                crate::step_brep::append_analytic_step_solid(&sub, solid_name, s, next_id)
+                crate::step_brep::append_analytic_step_solid(&sub, &shell_name, s, next_id)
             {
                 lifted.push(info);
             } else {
@@ -2492,6 +2773,7 @@ fn append_step_solids(
         s.truncate(saved_len);
         *next_id = saved_id;
     }
+    use std::fmt::Write as _;
     let mut alloc = || {
         let id = *next_id;
         *next_id += 1;
@@ -2503,11 +2785,12 @@ fn append_step_solids(
     for v in &mesh.verts {
         let cpid = alloc();
         let vpid = alloc();
-        s.push_str(&format!(
-            "#{cpid}=CARTESIAN_POINT('',({:.8},{:.8},{:.8}));\n",
+        let _ = writeln!(
+            s,
+            "#{cpid}=CARTESIAN_POINT('',({:.8},{:.8},{:.8}));",
             v.x, v.y, v.z
-        ));
-        s.push_str(&format!("#{vpid}=VERTEX_POINT('',#{cpid});\n"));
+        );
+        let _ = writeln!(s, "#{vpid}=VERTEX_POINT('',#{cpid});");
         cp_ids.push(cpid);
         vp_ids.push(vpid);
     }
@@ -2561,19 +2844,18 @@ fn append_step_solids(
                 let vec_id = alloc();
                 let line_id = alloc();
                 let ec_id = alloc();
-                s.push_str(&format!(
-                    "#{dir_id}=DIRECTION('',({:.8},{:.8},{:.8}));\n",
+                let _ = writeln!(
+                    s,
+                    "#{dir_id}=DIRECTION('',({:.8},{:.8},{:.8}));",
                     d.x, d.y, d.z
-                ));
-                s.push_str(&format!("#{vec_id}=VECTOR('',#{dir_id},1.0);\n"));
-                s.push_str(&format!(
-                    "#{line_id}=LINE('',#{},#{vec_id});\n",
-                    cp_ids[key.0]
-                ));
-                s.push_str(&format!(
-                    "#{ec_id}=EDGE_CURVE('',#{},#{},#{line_id},.T.);\n",
+                );
+                let _ = writeln!(s, "#{vec_id}=VECTOR('',#{dir_id},1.0);");
+                let _ = writeln!(s, "#{line_id}=LINE('',#{},#{vec_id});", cp_ids[key.0]);
+                let _ = writeln!(
+                    s,
+                    "#{ec_id}=EDGE_CURVE('',#{},#{},#{line_id},.T.);",
                     vp_ids[key.0], vp_ids[key.1]
-                ));
+                );
                 ec_id
             });
         }
@@ -2628,43 +2910,45 @@ fn append_step_solids(
                 continue;
             };
             let oe_id = alloc();
-            s.push_str(&format!(
-                "#{oe_id}=ORIENTED_EDGE('',*,*,#{ec_id},{same_sense});\n"
-            ));
+            let _ = writeln!(s, "#{oe_id}=ORIENTED_EDGE('',*,*,#{ec_id},{same_sense});");
             oe_ids.push(oe_id);
         }
         if oe_ids.len() < 3 {
             continue;
         }
         let el_id = alloc();
-        let oe_list: Vec<String> = oe_ids.iter().map(|id| format!("#{id}")).collect();
-        s.push_str(&format!(
-            "#{el_id}=EDGE_LOOP('',({}));\n",
-            oe_list.join(",")
-        ));
+        let _ = write!(s, "#{el_id}=EDGE_LOOP('',(");
+        for (i, id) in oe_ids.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "#{id}");
+        }
+        s.push_str("));\n");
         let fb_id = alloc();
-        s.push_str(&format!("#{fb_id}=FACE_OUTER_BOUND('',#{el_id},.T.);\n"));
+        let _ = writeln!(s, "#{fb_id}=FACE_OUTER_BOUND('',#{el_id},.T.);");
         let n_dir = alloc();
         let r_dir = alloc();
         let ax_id = alloc();
         let pl_id = alloc();
         let af_id = alloc();
-        s.push_str(&format!(
-            "#{n_dir}=DIRECTION('',({:.8},{:.8},{:.8}));\n",
+        let _ = writeln!(
+            s,
+            "#{n_dir}=DIRECTION('',({:.8},{:.8},{:.8}));",
             fnrm.x, fnrm.y, fnrm.z
-        ));
-        s.push_str(&format!(
-            "#{r_dir}=DIRECTION('',({:.8},{:.8},{:.8}));\n",
+        );
+        let _ = writeln!(
+            s,
+            "#{r_dir}=DIRECTION('',({:.8},{:.8},{:.8}));",
             ref_dir.x, ref_dir.y, ref_dir.z
-        ));
-        s.push_str(&format!(
-            "#{ax_id}=AXIS2_PLACEMENT_3D('',#{},#{n_dir},#{r_dir});\n",
+        );
+        let _ = writeln!(
+            s,
+            "#{ax_id}=AXIS2_PLACEMENT_3D('',#{},#{n_dir},#{r_dir});",
             cp_ids[fv[0]]
-        ));
-        s.push_str(&format!("#{pl_id}=PLANE('',#{ax_id});\n"));
-        s.push_str(&format!(
-            "#{af_id}=ADVANCED_FACE('',(#{fb_id}),#{pl_id},.T.);\n"
-        ));
+        );
+        let _ = writeln!(s, "#{pl_id}=PLANE('',#{ax_id});");
+        let _ = writeln!(s, "#{af_id}=ADVANCED_FACE('',(#{fb_id}),#{pl_id},.T.);");
         face_ids[*shell_id].push(af_id);
         shell_face_mats[*shell_id].push((af_id, *mat_id));
     }
@@ -2675,8 +2959,14 @@ fn append_step_solids(
             return Err(format!("empty STEP shell in '{solid_name}'"));
         }
         let id = alloc();
-        let refs: Vec<_> = faces.iter().map(|f| format!("#{f}")).collect();
-        s.push_str(&format!("#{id}=CLOSED_SHELL('',({}));\n", refs.join(",")));
+        let _ = write!(s, "#{id}=CLOSED_SHELL('',(");
+        for (i, f) in faces.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "#{f}");
+        }
+        s.push_str("));\n");
         shell_ids.push(id);
     }
     let mut voids = vec![Vec::new(); shells.len()];
@@ -2697,19 +2987,29 @@ fn append_step_solids(
         voids[owner].push(format!("#{id}"));
         void_mats[owner].extend_from_slice(&shell_face_mats[i]);
     }
-    let name = step_escape_str(solid_name);
+    let pos_count = shells.iter().filter(|sh| sh.volume > 0.0).count();
+    let mut pos_idx = 0usize;
     let mut solids = Vec::new();
     for (i, shell) in shells.iter().enumerate().filter(|(_, sh)| sh.volume >= 0.0) {
         if shell.volume == 0.0 {
             return Err(format!("zero-volume STEP shell in '{solid_name}'"));
         }
+        let solid_label = if pos_count > 1 {
+            let label = step_escape_str(&format!("{solid_name}_{pos_idx}"));
+            pos_idx += 1;
+            label
+        } else {
+            step_escape_str(solid_name)
+        };
         let id = alloc();
         let outer = shell_ids[i];
         if voids[i].is_empty() {
-            s.push_str(&format!("#{id}=MANIFOLD_SOLID_BREP('{name}',#{outer});\n"));
+            s.push_str(&format!(
+                "#{id}=MANIFOLD_SOLID_BREP('{solid_label}',#{outer});\n"
+            ));
         } else {
             s.push_str(&format!(
-                "#{id}=BREP_WITH_VOIDS('{name}',#{outer},({}));\n",
+                "#{id}=BREP_WITH_VOIDS('{solid_label}',#{outer},({}));\n",
                 voids[i].join(",")
             ));
         }
@@ -2839,17 +3139,31 @@ pub fn write_scene_step_bytes_with_unit(
     parts: &[(&str, &PolyMesh)],
     unit: Unit,
 ) -> Result<Vec<u8>, String> {
-    let non_empty: Vec<(&str, &PolyMesh)> = parts
+    let grouped: Vec<(&str, Option<&str>, &PolyMesh)> =
+        parts.iter().map(|&(n, m)| (n, None, m)).collect();
+    write_grouped_scene_step_bytes_with_unit(&grouped, unit)
+}
+
+/// Export a multi-part scene to STEP AP214 preserving nested `group("a/b")` sub-assemblies as
+/// intermediate `PRODUCT` + `NEXT_ASSEMBLY_USAGE_OCCURRENCE` nodes.
+pub fn write_grouped_scene_step_bytes_with_unit(
+    parts: &[(&str, Option<&str>, &PolyMesh)],
+    unit: Unit,
+) -> Result<Vec<u8>, String> {
+    let non_empty: Vec<(&str, Option<&str>, &PolyMesh)> = parts
         .iter()
         .copied()
-        .filter(|(_, m)| !m.verts.is_empty() && !m.faces.is_empty())
+        .filter(|(_, _, m)| !m.verts.is_empty() && !m.faces.is_empty())
         .collect();
     if non_empty.is_empty() {
         return Err("cannot export empty scene to STEP".into());
     }
-    let est_v: usize = non_empty.iter().map(|(_, m)| m.verts.len()).sum();
-    let est_f: usize = non_empty.iter().map(|(_, m)| m.faces.len()).sum();
-    let is_assembly = non_empty.len() > 1;
+    let est_v: usize = non_empty.iter().map(|(_, _, m)| m.verts.len()).sum();
+    let est_f: usize = non_empty.iter().map(|(_, _, m)| m.faces.len()).sum();
+    let has_groups = non_empty.iter().any(|(_, g, _)| {
+        g.is_some_and(|p| p.split('/').any(|seg| !seg.trim().is_empty()))
+    });
+    let is_assembly = non_empty.len() > 1 || has_groups;
     let rep_name = if is_assembly {
         "sculta_scene"
     } else {
@@ -2883,12 +3197,12 @@ pub fn write_scene_step_bytes_with_unit(
     ));
 
     let mut next_id = 20usize;
-    let mut emitted: Vec<(&str, Vec<crate::step_brep::StepSolidInfo>, &PolyMesh)> =
+    let mut emitted: Vec<(&str, Option<&str>, Vec<crate::step_brep::StepSolidInfo>, &PolyMesh)> =
         Vec::with_capacity(non_empty.len());
-    for &(name, mesh) in &non_empty {
+    for &(name, group, mesh) in &non_empty {
         let infos = append_step_solids(mesh, name, &mut s, &mut next_id)?;
         if !infos.is_empty() {
-            emitted.push((name, infos, mesh));
+            emitted.push((name, group, infos, mesh));
         }
     }
     if emitted.is_empty() {
@@ -2901,12 +3215,12 @@ pub fn write_scene_step_bytes_with_unit(
         id
     };
 
-    if emitted.len() == 1 {
+    if emitted.len() == 1 && !has_groups {
         let rep_id = alloc();
         let sdr_id = alloc();
         let prpc_id = alloc();
         let item_refs: Vec<String> = emitted[0]
-            .1
+            .2
             .iter()
             .map(|info| format!("#{}", info.msb_id))
             .collect();
@@ -2921,7 +3235,7 @@ pub fn write_scene_step_bytes_with_unit(
             "#{prpc_id}=PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#4));\n"
         ));
     } else {
-        // Multi-part AP214 assembly hierarchy with per-part PRODUCT + NEXT_ASSEMBLY_USAGE_OCCURRENCE.
+        // Multi-part AP214 assembly hierarchy preserving nested `group("a/b")` sub-assemblies.
         let orig_cp = alloc();
         let dir_z = alloc();
         let dir_x = alloc();
@@ -2948,7 +3262,85 @@ pub fn write_scene_step_bytes_with_unit(
         ));
 
         let mut all_prod_ids = vec![4usize];
-        for (part_name, infos, _) in &emitted {
+        // Maps normalized group path (e.g. "asm", "asm/main") -> (pd_id, rep_id, ax_id).
+        let mut group_nodes: std::collections::BTreeMap<String, (usize, usize, usize)> =
+            std::collections::BTreeMap::new();
+
+        for (part_name, group_opt, infos, _) in &emitted {
+            let mut parent_pd = 7usize;
+            let mut parent_rep = root_rep;
+            let mut parent_ax = root_ax;
+
+            if let Some(group_path) = group_opt {
+                let mut prefix = String::new();
+                for seg in group_path.split('/').map(str::trim).filter(|seg| !seg.is_empty()) {
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(seg);
+                    if let Some(&(g_pd, g_rep, g_ax)) = group_nodes.get(&prefix) {
+                        parent_pd = g_pd;
+                        parent_rep = g_rep;
+                        parent_ax = g_ax;
+                    } else {
+                        let g_esc = step_escape_str(seg);
+                        let g_prod = alloc();
+                        let g_pdf = alloc();
+                        let g_pd = alloc();
+                        let g_pds = alloc();
+                        let g_ax = alloc();
+                        let g_rep = alloc();
+                        let g_sdr = alloc();
+                        let g_idt = alloc();
+                        let g_srr = alloc();
+                        let g_nauo = alloc();
+                        let g_npds = alloc();
+                        let g_cdsr = alloc();
+                        all_prod_ids.push(g_prod);
+                        s.push_str(&format!(
+                            "#{g_prod}=PRODUCT('{g_esc}','{g_esc}','',(#3));\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_pdf}=PRODUCT_DEFINITION_FORMATION('','',#{g_prod});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_pd}=PRODUCT_DEFINITION('design','',#{g_pdf},#6);\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_pds}=PRODUCT_DEFINITION_SHAPE('','',#{g_pd});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_ax}=AXIS2_PLACEMENT_3D('{g_esc}',#{orig_cp},#{dir_z},#{dir_x});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_rep}=SHAPE_REPRESENTATION('{g_esc}',(#{g_ax}),#13);\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_sdr}=SHAPE_DEFINITION_REPRESENTATION(#{g_pds},#{g_rep});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_idt}=ITEM_DEFINED_TRANSFORMATION('','',#{parent_ax},#{g_ax});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_srr}=(REPRESENTATION_RELATIONSHIP('','',#{g_rep},#{parent_rep})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{g_idt})SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_nauo}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{g_esc}','{g_esc}','',#{parent_pd},#{g_pd},$);\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_npds}=PRODUCT_DEFINITION_SHAPE('','',#{g_nauo});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_cdsr}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{g_srr},#{g_npds});\n"
+                        ));
+                        group_nodes.insert(prefix.clone(), (g_pd, g_rep, g_ax));
+                        parent_pd = g_pd;
+                        parent_rep = g_rep;
+                        parent_ax = g_ax;
+                    }
+                }
+            }
+
             let esc = step_escape_str(part_name);
             let p_id = alloc();
             let pdf_id = alloc();
@@ -2989,13 +3381,13 @@ pub fn write_scene_step_bytes_with_unit(
                 "#{p_sdr}=SHAPE_DEFINITION_REPRESENTATION(#{pds_id},#{p_rep});\n"
             ));
             s.push_str(&format!(
-                "#{idt_id}=ITEM_DEFINED_TRANSFORMATION('','',#{root_ax},#{p_ax});\n"
+                "#{idt_id}=ITEM_DEFINED_TRANSFORMATION('','',#{parent_ax},#{p_ax});\n"
             ));
             s.push_str(&format!(
-                "#{srr_id}=(REPRESENTATION_RELATIONSHIP('','',#{p_rep},#{root_rep})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{idt_id})SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+                "#{srr_id}=(REPRESENTATION_RELATIONSHIP('','',#{p_rep},#{parent_rep})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{idt_id})SHAPE_REPRESENTATION_RELATIONSHIP());\n"
             ));
             s.push_str(&format!(
-                "#{nauo_id}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{esc}','{esc}','',#7,#{pd_id},$);\n"
+                "#{nauo_id}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{esc}','{esc}','',#{parent_pd},#{pd_id},$);\n"
             ));
             s.push_str(&format!(
                 "#{npds_id}=PRODUCT_DEFINITION_SHAPE('','',#{nauo_id});\n"
@@ -3014,7 +3406,7 @@ pub fn write_scene_step_bytes_with_unit(
 
     let style_inputs: Vec<(crate::step_brep::StepSolidInfo, &PolyMesh)> = emitted
         .into_iter()
-        .flat_map(|(_, infos, mesh)| infos.into_iter().map(move |info| (info, mesh)))
+        .flat_map(|(_, _, infos, mesh)| infos.into_iter().map(move |info| (info, mesh)))
         .collect();
     emit_step_presentation_styles(&style_inputs, &mut s, &mut next_id);
 

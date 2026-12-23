@@ -92,7 +92,7 @@ Convert 3D/2D assets and `.sculta` scripts across 20 formats:
 ### `spec`
 
 - Both CLIs: `spec [--dialect pipe|compact] [--topic <deform|curves|uv|normals|remesh|scene|stdlib>] [--gbnf]` (also accepts topic as a positional argument, e.g. `sculta spec stdlib`).
-- Preview render mode flag on `eval`/`render`/`lint`/`draw`: `--mode shaded|section|wire|scale` (`section` = mid-plane cutaway with hatched cap; `wire` = clay + full mesh edge overlay; `scale` = orthographic ruler ticks + scale bar).
+- Preview render mode flag on `eval`/`render`/`lint`/`draw`: `--mode shaded|section|wire|scale` (`section` = mid-plane cutaway with hatched cap; `wire` = clay + full mesh edge overlay; `scale` = orthographic ruler ticks + scale bar); pass `--aa` for opt-in 2x supersampled antialiasing on PNG previews.
 
 ## Exit codes
 
@@ -125,6 +125,7 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | `GRAZING_GAP` | warn | Two parts do not touch but are closer than 0.03% / 0.05% / 0.05% of the diagonal of their joint bbox, or than `--contact-tolerance LEN` when given (contact kind `NEAR_GAP`). |
 | `CONTACT_CHECK_INCOMPLETE` | warn | More than 4,096 candidate pairs need contact checks. The warning on `scene` reports how many were checked and skipped. “At least” marks a lower bound when counting stops early. With `--report-disjoint`, every pair counts and the total is exact. |
 | `SCULTA_BOOLEAN_APPROXIMATE` | warn | A Boolean operation in the scene history used a shifted tool. The shift distance does not bound the error in the result. Reported on `scene`. |
+| `SUBSURF_SEAM_WRINKLE` | warn | Uncreased `subsurf()` created a ring of new sharp convex ridges (`>15°`) along a concave seam (e.g. after `add()`). Pass `crease=true` or `crease=20` to keep boolean seams clean. Reported on `scene`. |
 | `EMPTY_SCENE` | warn | The scene has no part or instance to check. `eval --critique` omits this warning because the observation already says `parts=0`. |
 
 ## Environment variables

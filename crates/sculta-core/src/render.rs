@@ -1301,6 +1301,10 @@ pub struct PreviewOptions {
     pub mode: RenderMode,
     /// Optional unit symbol (`"mm"`, `"m"`, `"in"`, ...) shown on `RenderMode::Scale` labels.
     pub unit_label: Option<&'static str>,
+    /// Opt-in 2x supersampled antialiasing (renders geometry at 2x and box-downsamples; #788).
+    pub aa: bool,
+    /// Optional explicit dihedral crease-angle threshold in degrees for feature-edge lines (#788).
+    pub crease_angle_deg: Option<f64>,
 }
 
 fn render_views_to_png(
@@ -1349,7 +1353,7 @@ fn render_framebuffer(
         double_sided: bool,
     }
 
-    let corner_normals = if mesh.smooth_angle_deg.is_some() {
+    let corner_normals = if mesh.has_any_smooth() {
         Some(mesh.compute_corner_normals_flat())
     } else {
         None
@@ -1468,10 +1472,27 @@ fn render_framebuffer(
 
     let blend_faces = blend::prepare(mesh, &face_normals, &translucent_faces);
 
-    // Collect crisp feature edges (respecting smooth_angle_deg so smooth curved surfaces stay clean)
+    // Collect crisp feature edges in world space (respecting per-part smooth_spans, explicit
+    // smooth(angle=), and PreviewOptions.crease_angle_deg) so symmetric corners render identically
+    // (#788). On default auto-smooth (35 deg), use 25 deg between distinct/planar faces (so 31.4 deg
+    // chamfer miters stay crisp across all corners) while keeping 35 deg on faces sharing the same
+    // curved analytic surface (so 12-16 seg cylinders/spheres stay smooth).
     edge_runs.sort_unstable_by_key(|&(k, _)| k);
-    let edge_angle_deg = mesh.smooth_angle_deg.map(|a| a.clamp(22.0, 89.0)).unwrap_or(22.0);
-    let cos_thresh = edge_angle_deg.to_radians().cos();
+    let default_smooth = crate::mesh::DEFAULT_SMOOTH_ANGLE_DEG;
+    let has_smooth_spans = !mesh.smooth_spans().is_empty();
+    let cos_for = |smooth_opt: Option<f64>, same_curved_surface: bool| -> f64 {
+        let explicit = options.crease_angle_deg.or_else(|| {
+            smooth_opt.filter(|a| (*a - default_smooth).abs() > 1e-6)
+        });
+        let deg = match explicit {
+            Some(a) => a.clamp(0.0, 180.0),
+            None if same_curved_surface => default_smooth,
+            None => 25.0,
+        };
+        deg.to_radians().cos()
+    };
+    let global_planar_cos = cos_for(mesh.smooth_angle_deg, false);
+    let global_curved_cos = cos_for(mesh.smooth_angle_deg, true);
     let mut feature_edges: Vec<(usize, usize)> = Vec::new();
     let mut ei = 0usize;
     while ei < edge_runs.len() {
@@ -1483,9 +1504,33 @@ fn render_framebuffer(
         let is_sharp = if options.mode == RenderMode::Wire || ej - ei != 2 {
             true
         } else {
-            let n0 = face_normals[edge_runs[ei].1 as usize];
-            let n1 = face_normals[edge_runs[ei + 1].1 as usize];
-            n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh
+            let f0 = edge_runs[ei].1 as usize;
+            let f1 = edge_runs[ei + 1].1 as usize;
+            let n0 = face_normals[f0];
+            let n1 = face_normals[f1];
+            if n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 {
+                let same_curved_surface = match (mesh.faces[f0].surface, mesh.faces[f1].surface) {
+                    (Some(s0), Some(s1)) if s0.id == s1.id => mesh
+                        .surfaces
+                        .get(s0.id as usize)
+                        .is_some_and(|s| {
+                            !matches!(s, crate::analytic::AnalyticSurface::Plane { .. })
+                        }),
+                    _ => false,
+                };
+                let thresh = if has_smooth_spans {
+                    let c0 = cos_for(mesh.face_smooth_policy(f0).0, same_curved_surface);
+                    let c1 = cos_for(mesh.face_smooth_policy(f1).0, same_curved_surface);
+                    c0.max(c1)
+                } else if same_curved_surface {
+                    global_curved_cos
+                } else {
+                    global_planar_cos
+                };
+                n0.dot(n1) < thresh
+            } else {
+                false
+            }
         };
         if is_sharp {
             feature_edges.push(((key >> 32) as usize, (key & 0xFFFF_FFFF) as usize));
@@ -1498,10 +1543,17 @@ fn render_framebuffer(
 
     RENDER_POOL.with(|pool| {
         let mut fb = pool.borrow_mut();
-        fb.reset(width, height);
+        let ss = if options.aa && frame.is_none() && width <= 2048 && height <= 2048 {
+            2usize
+        } else {
+            1usize
+        };
+        let rw = width * ss;
+        let rh = height * ss;
+        fb.reset(rw, rh);
         fb.alpha.clear();
         if options.transparent {
-            fb.alpha.resize(width * height, 0);
+            fb.alpha.resize(rw * rh, 0);
         }
 
         struct OrthoScaleMetrics {
@@ -1515,18 +1567,32 @@ fn render_framebuffer(
             cy: f64,
             scale: f64,
         }
+        struct DeferredOverlay<'a> {
+            label: &'a str,
+            vp: (i32, i32, i32, i32),
+            metrics: Option<OrthoScaleMetrics>,
+        }
         let mesh_size = mesh.aabb().size();
-        for (label, cam, vp) in views {
+        let mut deferred_overlays: Vec<DeferredOverlay<'_>> = Vec::with_capacity(views.len());
+        for (label, cam, orig_vp) in views {
+            let ssi = ss as i32;
+            let vp = (
+                orig_vp.0 * ssi,
+                orig_vp.1 * ssi,
+                orig_vp.2 * ssi,
+                orig_vp.3 * ssi,
+            );
             let mut ortho_metrics: Option<OrthoScaleMetrics> = None;
             let ssao_vp = if let Some(frame) = frame {
                 for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                     let [x, y, d] = frame.project(p);
                     *dst = [x as f32, y as f32, frame.buffer_depth(d) as f32];
                 }
-                *vp
+                vp
             } else {
-                let vpw = (vp.2 - vp.0) as f64;
-                let vph = (vp.3 - vp.1) as f64;
+                let ssf = ss as f64;
+                let vpw1 = (orig_vp.2 - orig_vp.0) as f64;
+                let vph1 = (orig_vp.3 - orig_vp.1) as f64;
                 let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(&mesh.verts, cam);
                 let u_mid = 0.5 * (u_min + u_max);
                 let v_mid = 0.5 * (v_min + v_max);
@@ -1534,16 +1600,16 @@ fn render_framebuffer(
                 let v_span = (v_max - v_min).max(1e-4);
                 let d_span = (d_max - d_min).max(1e-4);
                 let inv_d_span = 1.0 / d_span;
-                let label_pad = if options.hide_labels { 0.0 } else { 22.0f64.min(vph * 0.12) };
-                let (left_pad, bot_pad, fill_frac) = if options.mode == RenderMode::Scale {
-                    (22.0f64.min(vpw * 0.12), 18.0f64.min(vph * 0.10), 0.78)
+                let label_pad1 = if options.hide_labels { 0.0 } else { 22.0f64.min(vph1 * 0.12) };
+                let (left_pad1, bot_pad1, fill_frac) = if options.mode == RenderMode::Scale {
+                    (22.0f64.min(vpw1 * 0.12), 18.0f64.min(vph1 * 0.10), 0.78)
                 } else {
                     (0.0, 0.0, 0.86)
                 };
-                let scale = (fill_frac * (vpw - left_pad) / u_span)
-                    .min(fill_frac * (vph - label_pad - bot_pad) / v_span);
-                let cx = vp.0 as f64 + left_pad + 0.5 * (vpw - left_pad);
-                let cy = vp.1 as f64 + label_pad + 0.5 * (vph - label_pad - bot_pad);
+                let scale1 = (fill_frac * (vpw1 - left_pad1) / u_span)
+                    .min(fill_frac * (vph1 - label_pad1 - bot_pad1) / v_span);
+                let cx1 = orig_vp.0 as f64 + left_pad1 + 0.5 * (vpw1 - left_pad1);
+                let cy1 = orig_vp.1 as f64 + label_pad1 + 0.5 * (vph1 - label_pad1 - bot_pad1);
                 ortho_metrics = Some(OrthoScaleMetrics {
                     u_min,
                     u_max,
@@ -1551,11 +1617,14 @@ fn render_framebuffer(
                     v_max,
                     u_mid,
                     v_mid,
-                    cx,
-                    cy,
-                    scale,
+                    cx: cx1,
+                    cy: cy1,
+                    scale: scale1,
                 });
 
+                let cx = cx1 * ssf;
+                let cy = cy1 * ssf;
+                let scale = scale1 * ssf;
                 for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                     let sx = cx + (p.dot(cam.right) - u_mid) * scale;
                     let sy = cy - (p.dot(cam.up) - v_mid) * scale;
@@ -1601,7 +1670,7 @@ fn render_framebuffer(
                 let p2 = proj_verts[t.verts[2]];
                 let flip = if back_facing { -1.0 } else { 1.0 };
                 if t.is_section_cap {
-                    fb.raster_tri_hatched(p0, p1, p2, [238, 146, 108], [72, 38, 30], *vp);
+                    fb.raster_tri_hatched(p0, p1, p2, [238, 146, 108], [72, 38, 30], vp);
                 } else if t.is_smooth {
                     let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
                         let nv = nv * flip;
@@ -1623,7 +1692,7 @@ fn render_framebuffer(
                         shade(t.corner_n[0], t.base[0]),
                         shade(t.corner_n[1], t.base[1]),
                         shade(t.corner_n[2], t.base[2]),
-                        *vp,
+                        vp,
                     );
                 } else {
                     let n = t.face_n * flip;
@@ -1639,10 +1708,10 @@ fn render_framebuffer(
                         ]
                     };
                     if t.base[0] == t.base[1] && t.base[1] == t.base[2] {
-                        fb.raster_tri(p0, p1, p2, col(t.base[0]).map(|c| c as u8), *vp);
+                        fb.raster_tri(p0, p1, p2, col(t.base[0]).map(|c| c as u8), vp);
                     } else {
                         let [c0, c1, c2] = t.base.map(col);
-                        fb.raster_tri_gouraud(paint_frame(t), p0, p1, p2, c0, c1, c2, *vp);
+                        fb.raster_tri_gouraud(paint_frame(t), p0, p1, p2, c0, c1, c2, vp);
                     }
                 }
             }
@@ -1650,7 +1719,7 @@ fn render_framebuffer(
             if options.transparent {
                 let Framebuffer { alpha, zbuf, .. } = &mut *fb;
                 for y in vp.1 as usize..vp.3 as usize {
-                    let row = y * width + vp.0 as usize..y * width + vp.2 as usize;
+                    let row = y * rw + vp.0 as usize..y * rw + vp.2 as usize;
                     for (a, &z) in alpha[row.clone()].iter_mut().zip(&zbuf[row]) {
                         *a = if z < 2.0 { 255 } else { 0 };
                     }
@@ -1667,7 +1736,7 @@ fn render_framebuffer(
                 [32, 42, 58]
             };
             for &(a, b) in &feature_edges {
-                fb.draw_line_z(proj_verts[a], proj_verts[b], edge_col, infinity_depth, *vp);
+                fb.draw_line_z(proj_verts[a], proj_verts[b], edge_col, infinity_depth, vp);
             }
 
             // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
@@ -1699,16 +1768,72 @@ fn render_framebuffer(
                     };
                     let n = if t.is_smooth { t.corner_n } else { [t.face_n; 3] };
                     let (c0, c1, c2) = (shade(n[0], t.base[0]), shade(n[1], t.base[1]), shade(n[2], t.base[2]));
-                    fb.raster_tri_blend(paint_frame(t), p0, p1, p2, c0, c1, c2, t.alpha, *vp);
+                    fb.raster_tri_blend(paint_frame(t), p0, p1, p2, c0, c1, c2, t.alpha, vp);
                 }
             }
 
+            deferred_overlays.push(DeferredOverlay {
+                label,
+                vp: *orig_vp,
+                metrics: ortho_metrics,
+            });
+        }
+
+        if ss == 2 {
+            // 2x2 box-filter downsample from (2*width, 2*height) to (width, height) (#788).
+            let mut down_rgb = vec![0u8; width * height * 3];
+            for y in 0..height {
+                let r0 = (y * 2) * rw * 3;
+                let r1 = (y * 2 + 1) * rw * 3;
+                let dst_row = y * width * 3;
+                for x in 0..width {
+                    let s0 = r0 + x * 6;
+                    let s1 = r1 + x * 6;
+                    let d = dst_row + x * 3;
+                    for c in 0..3 {
+                        let sum = fb.rgb[s0 + c] as u16
+                            + fb.rgb[s0 + 3 + c] as u16
+                            + fb.rgb[s1 + c] as u16
+                            + fb.rgb[s1 + 3 + c] as u16;
+                        down_rgb[d + c] = ((sum + 2) >> 2) as u8;
+                    }
+                }
+            }
+            fb.rgb = down_rgb;
+            if options.transparent {
+                let mut down_a = vec![0u8; width * height];
+                for y in 0..height {
+                    let r0 = (y * 2) * rw;
+                    let r1 = (y * 2 + 1) * rw;
+                    let dst_row = y * width;
+                    for x in 0..width {
+                        let s0 = r0 + x * 2;
+                        let s1 = r1 + x * 2;
+                        let sum = fb.alpha[s0] as u16
+                            + fb.alpha[s0 + 1] as u16
+                            + fb.alpha[s1] as u16
+                            + fb.alpha[s1 + 1] as u16;
+                        down_a[dst_row + x] = ((sum + 2) >> 2) as u8;
+                    }
+                }
+                fb.alpha = down_a;
+            }
+            fb.w = width;
+            fb.h = height;
+        }
+
+        for DeferredOverlay {
+            label,
+            vp: orig_vp,
+            metrics: ortho_metrics,
+        } in deferred_overlays
+        {
             if options.mode == RenderMode::Scale {
                 if let Some(m) = ortho_metrics {
                     let is_iso = label.starts_with("ISO");
                     draw_scale_overlay(
                         &mut fb,
-                        *vp,
+                        orig_vp,
                         (m.u_min, m.u_max, m.v_min, m.v_max),
                         (m.u_mid, m.v_mid, m.cx, m.cy, m.scale),
                         !is_iso,
@@ -1726,7 +1851,7 @@ fn render_framebuffer(
                     RenderMode::Wire => format!("{label}-WIRE"),
                     RenderMode::Scale => format!("{label}-SCALE"),
                 };
-                fb.draw_label(vp.0 + 8, vp.1 + 8, &tag);
+                fb.draw_label(orig_vp.0 + 8, orig_vp.1 + 8, &tag);
             }
         }
 
@@ -2576,6 +2701,378 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
+/// Designer-supplied fit designation attached to a bore callout in an SVG blueprint.
+///
+/// Fit designations are never invented automatically; they appear on a drawing only when
+/// explicitly supplied via [`BlueprintOptions::fit_callouts`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FitCalloutSpec {
+    /// Optional nominal bore diameter (in model units) to target; `None` targets the primary
+    /// (largest) standalone bore.
+    pub nominal_diameter: Option<f64>,
+    /// Fit or tolerance class string, e.g. `"H7"` or `"H7/g6"`.
+    pub designation: String,
+}
+
+impl FitCalloutSpec {
+    /// Parse `"H7"` (primary bore) or `"20=H7"` / `"Ø20=H7"` / `"20:H7"` (targeted nominal bore).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let s = spec.trim();
+        if s.is_empty() {
+            return Err("fit callout specification must not be empty".into());
+        }
+        let split = s.find('=').or_else(|| s.find(':'));
+        if let Some(idx) = split {
+            let dia_part = s[..idx]
+                .trim()
+                .trim_start_matches('Ø')
+                .trim_start_matches('ø')
+                .trim();
+            let desig = s[idx + 1..].trim();
+            if desig.is_empty() {
+                return Err(format!("missing fit designation in '{spec}'"));
+            }
+            let dia = dia_part
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| {
+                    format!("invalid nominal bore diameter '{dia_part}' in fit spec '{spec}'")
+                })?;
+            Ok(Self {
+                nominal_diameter: Some(dia),
+                designation: desig.to_string(),
+            })
+        } else {
+            Ok(Self {
+                nominal_diameter: None,
+                designation: s.to_string(),
+            })
+        }
+    }
+}
+
+/// Opt-in engineering blueprint annotation options.
+///
+/// [`BlueprintOptions::default`] leaves SVG output byte-for-byte identical to the baseline
+/// overall-dimension blueprint.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BlueprintOptions {
+    /// Emit `Ød` bore callouts and `"n × Ød on ØD bolt circle"` patterns on orthographic views
+    /// aligned with the bore axis.
+    pub feature_callouts: bool,
+    /// Designer-supplied ISO fit designations attached to matching bore callouts.
+    pub fit_callouts: Vec<FitCalloutSpec>,
+}
+
+impl BlueprintOptions {
+    #[inline]
+    pub fn wants_callouts(&self) -> bool {
+        self.feature_callouts || !self.fit_callouts.is_empty()
+    }
+}
+
+fn format_callout_number(val: f64) -> String {
+    let rounded = (val * 1000.0).round() / 1000.0;
+    let s = format!("{rounded:.3}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn escape_svg_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn circumcenter_2d(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> Option<(f64, f64, f64)> {
+    let (ax, ay) = p0;
+    let (bx, by) = p1;
+    let (cx, cy) = p2;
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-12 {
+        return None;
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let r = (ax - ux).hypot(ay - uy);
+    (ux.is_finite() && uy.is_finite() && r.is_finite() && r > 1e-6).then_some((ux, uy, r))
+}
+
+fn detect_bolt_circle(pts: &[(f64, f64)], bore_dia: f64) -> Option<(f64, f64, f64)> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let check_center = |cx: f64, cy: f64| -> Option<(f64, f64, f64)> {
+        let mut r_sum = 0.0;
+        for &(u, v) in pts {
+            r_sum += (u - cx).hypot(v - cy);
+        }
+        let r_mean = r_sum / (pts.len() as f64);
+        if r_mean <= 0.5 * bore_dia {
+            return None;
+        }
+        let tol = (0.02 * r_mean).max(1e-3);
+        let all_on_circle = pts
+            .iter()
+            .all(|&(u, v)| ((u - cx).hypot(v - cy) - r_mean).abs() <= tol);
+        all_on_circle.then_some((cx, cy, r_mean))
+    };
+
+    // First try the arithmetic centroid (exact for all symmetric bolt patterns).
+    let inv_n = 1.0 / (pts.len() as f64);
+    let mx = pts.iter().map(|p| p.0).sum::<f64>() * inv_n;
+    let my = pts.iter().map(|p| p.1).sum::<f64>() * inv_n;
+    if let Some(res) = check_center(mx, my) {
+        return Some(res);
+    }
+
+    // Fallback for partial-arc bolt circles (3+ holes spanning < 360 deg).
+    let (ux, uy, _) = circumcenter_2d(pts[0], pts[pts.len() / 2], pts[pts.len() - 1])?;
+    check_center(ux, uy)
+}
+
+fn match_fit_designation(
+    dia: f64,
+    is_primary_standalone: bool,
+    fits: &[FitCalloutSpec],
+) -> Option<&str> {
+    let tol = (0.01 * dia).max(0.05);
+    if let Some(spec) = fits.iter().find(|f| {
+        f.nominal_diameter
+            .is_some_and(|nom| (nom - dia).abs() <= tol)
+    }) {
+        return Some(spec.designation.as_str());
+    }
+    if is_primary_standalone {
+        if let Some(spec) = fits.iter().find(|f| f.nominal_diameter.is_none()) {
+            return Some(spec.designation.as_str());
+        }
+    }
+    None
+}
+
+struct BlueprintViewFrame<'a> {
+    cam: &'a OrthoCam,
+    vx: f64,
+    vy: f64,
+    vw: f64,
+    cx: f64,
+    cy: f64,
+    u_mid: f64,
+    v_mid: f64,
+    scale: f64,
+}
+
+fn emit_view_feature_callouts(
+    svg: &mut String,
+    bores: &[&crate::features::CylindricalFeature],
+    frame: &BlueprintViewFrame<'_>,
+    fits: &[FitCalloutSpec],
+) {
+    let BlueprintViewFrame {
+        cam,
+        vx,
+        vy,
+        vw,
+        cx,
+        cy,
+        u_mid,
+        v_mid,
+        scale,
+    } = *frame;
+    struct ProjBore {
+        u: f64,
+        v: f64,
+        radius: f64,
+        diameter: f64,
+    }
+    let mut aligned: Vec<ProjBore> = bores
+        .iter()
+        .filter(|b| Vec3::from_array(b.axis).dot(cam.fwd).abs() >= 0.996)
+        .map(|b| {
+            let c = Vec3::from_array(b.center);
+            ProjBore {
+                u: c.dot(cam.right),
+                v: c.dot(cam.up),
+                radius: b.radius,
+                diameter: b.diameter,
+            }
+        })
+        .collect();
+    if aligned.is_empty() {
+        return;
+    }
+    // Sort deterministically: largest diameter first, then (u, v).
+    aligned.sort_by(|a, b| {
+        b.diameter
+            .total_cmp(&a.diameter)
+            .then_with(|| a.u.total_cmp(&b.u))
+            .then_with(|| a.v.total_cmp(&b.v))
+    });
+
+    // Cluster aligned bores by matching diameter.
+    let mut dia_groups: Vec<Vec<usize>> = Vec::new();
+    for (i, b) in aligned.iter().enumerate() {
+        let tol = (0.01 * b.diameter).max(0.05);
+        if let Some(g) = dia_groups
+            .iter_mut()
+            .find(|g| (aligned[g[0]].diameter - b.diameter).abs() <= tol)
+        {
+            g.push(i);
+        } else {
+            dia_groups.push(vec![i]);
+        }
+    }
+
+    struct CalloutItem {
+        target_x: f64,
+        target_y: f64,
+        label: String,
+    }
+    let mut callouts: Vec<CalloutItem> = Vec::new();
+    let mut pcd_rings: Vec<(f64, f64, f64)> = Vec::new();
+    let mut bore_crosshairs: Vec<(f64, f64, f64)> = Vec::new();
+
+    // Determine primary standalone bore diameter (largest bore that is not part of a bolt circle).
+    let mut group_bolt_circles: Vec<Option<(f64, f64, f64)>> = Vec::with_capacity(dia_groups.len());
+    for g in &dia_groups {
+        let pts: Vec<(f64, f64)> = g.iter().map(|&idx| (aligned[idx].u, aligned[idx].v)).collect();
+        let mean_d = g.iter().map(|&idx| aligned[idx].diameter).sum::<f64>() / (g.len() as f64);
+        group_bolt_circles.push(detect_bolt_circle(&pts, mean_d));
+    }
+    let primary_standalone_group = dia_groups
+        .iter()
+        .enumerate()
+        .filter(|(gi, _)| group_bolt_circles[*gi].is_none())
+        .max_by(|(_, a), (_, b)| aligned[a[0]].diameter.total_cmp(&aligned[b[0]].diameter))
+        .map(|(gi, _)| gi);
+
+    let to_px = |u: f64, v: f64| -> (f64, f64) {
+        (cx + (u - u_mid) * scale, cy - (v - v_mid) * scale)
+    };
+
+    for (gi, g) in dia_groups.iter().enumerate() {
+        let mean_d = g.iter().map(|&idx| aligned[idx].diameter).sum::<f64>() / (g.len() as f64);
+        let d_str = format_callout_number(mean_d);
+        let is_primary = primary_standalone_group == Some(gi);
+        let fit_suffix = match_fit_designation(mean_d, is_primary, fits)
+            .map(|f| format!(" {}", escape_svg_text(f)))
+            .unwrap_or_default();
+
+        for &idx in g {
+            let b = &aligned[idx];
+            let (bx, by) = to_px(b.u, b.v);
+            bore_crosshairs.push((bx, by, (b.radius * scale).clamp(4.0, 14.0)));
+        }
+
+        if let Some((pcu, pcv, pcr)) = group_bolt_circles[gi] {
+            let (pcx, pcy) = to_px(pcu, pcv);
+            pcd_rings.push((pcx, pcy, pcr * scale));
+            // Pick the bolt hole closest to the upper-left corner of the view for a clean leader.
+            let rep_idx = *g
+                .iter()
+                .min_by(|&&ia, &&ib| {
+                    let (ax, ay) = to_px(aligned[ia].u, aligned[ia].v);
+                    let (bx, by) = to_px(aligned[ib].u, aligned[ib].v);
+                    (ax + ay).total_cmp(&(bx + by))
+                })
+                .expect("non-empty bore group");
+            let rep = &aligned[rep_idx];
+            let (rx, ry) = to_px(rep.u, rep.v);
+            let pcd_str = format_callout_number(2.0 * pcr);
+            let label = format!(
+                "{} × Ø{d_str}{fit_suffix} on Ø{pcd_str} bolt circle",
+                g.len()
+            );
+            callouts.push(CalloutItem {
+                target_x: rx,
+                target_y: ry,
+                label,
+            });
+        } else {
+            let rep = &aligned[g[0]];
+            let (bx, by) = to_px(rep.u, rep.v);
+            // Aim leader arrow at the 45-deg upper-right rim of the bore circle.
+            let r_px = rep.radius * scale;
+            let rim_x = bx + r_px * std::f64::consts::FRAC_1_SQRT_2;
+            let rim_y = by - r_px * std::f64::consts::FRAC_1_SQRT_2;
+            let label = if g.len() > 1 {
+                format!("{} × Ø{d_str}{fit_suffix}", g.len())
+            } else {
+                format!("Ø{d_str}{fit_suffix}")
+            };
+            callouts.push(CalloutItem {
+                target_x: rim_x,
+                target_y: rim_y,
+                label,
+            });
+        }
+    }
+
+    svg.push_str(
+        r##"<g class="feature-callouts" stroke="#0369a1" stroke-width="1.0" fill="#0369a1" font-family="ui-monospace, Menlo, monospace" font-size="11">
+"##,
+    );
+    // Dashed pitch circles
+    for (pcx, pcy, pcr_px) in pcd_rings {
+        svg.push_str(&format!(
+            r##"<circle cx="{pcx:.2}" cy="{pcy:.2}" r="{pcr_px:.2}" fill="none" stroke-dasharray="6,3,1.5,3" stroke-opacity="0.65"/>
+"##
+        ));
+    }
+    // Bore center crosshairs
+    for (bx, by, arm) in bore_crosshairs {
+        let half = (arm * 0.45).clamp(3.0, 8.0);
+        svg.push_str(&format!(
+            r##"<line x1="{:.2}" y1="{by:.2}" x2="{:.2}" y2="{by:.2}" stroke-opacity="0.45"/>
+<line x1="{bx:.2}" y1="{:.2}" x2="{bx:.2}" y2="{:.2}" stroke-opacity="0.45"/>
+"##,
+            bx - half,
+            bx + half,
+            by - half,
+            by + half
+        ));
+    }
+    // Leader lines stacked neatly along the top margin of the view box (below the view title)
+    for (ci, item) in callouts.iter().enumerate() {
+        let label_y = vy + 46.0 + (ci as f64) * 18.0;
+        let on_right = ci % 2 == 0;
+        let (elbow_x, text_x, anchor) = if on_right {
+            (vx + vw - 22.0, vx + vw - 18.0, "end")
+        } else {
+            (vx + 22.0, vx + 18.0, "start")
+        };
+        let shoulder_x = if on_right {
+            (item.target_x + 28.0).min(elbow_x - 16.0)
+        } else {
+            (item.target_x - 28.0).max(elbow_x + 16.0)
+        };
+        svg.push_str(&format!(
+            r##"<polyline points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="none" marker-start="url(#arr)"/>
+<text x="{text_x:.1}" y="{:.1}" text-anchor="{anchor}" stroke="none">{}</text>
+"##,
+            item.target_x,
+            item.target_y,
+            shoulder_x,
+            label_y,
+            elbow_x,
+            label_y,
+            label_y - 3.0,
+            item.label
+        ));
+    }
+    svg.push_str("</g>\n");
+}
+
 /// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String
 /// (using metres for dimension labels).
 pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<String, String> {
@@ -2589,6 +3086,17 @@ pub fn render_blueprint_svg_string_with_unit(
     title: &str,
     unit: crate::units::Unit,
 ) -> Result<String, String> {
+    render_blueprint_svg_string_with_options(mesh, title, unit, &BlueprintOptions::default())
+}
+
+/// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String,
+/// labeling dimensions and volume with `unit` and optionally emitting bore & bolt-circle callouts.
+pub fn render_blueprint_svg_string_with_options(
+    mesh: &PolyMesh,
+    title: &str,
+    unit: crate::units::Unit,
+    opts: &BlueprintOptions,
+) -> Result<String, String> {
     let unit_sym = unit.symbol();
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot draw blueprint of empty mesh".into());
@@ -2596,6 +3104,12 @@ pub fn render_blueprint_svg_string_with_unit(
     let inv = crate::invariants::MeshInvariants::compute(mesh);
     let bb = mesh.aabb();
     let sz = bb.size();
+    let extracted_bores = if opts.wants_callouts() {
+        let feats = crate::features::extract_features(mesh);
+        Some(feats)
+    } else {
+        None
+    };
 
     // Collect crisp feature edges in deterministic lexicographic order (dihedral > 22 deg or boundary)
     let face_normals: Vec<Vec3> = (0..mesh.faces.len()).map(|fi| mesh.face_normal(fi)).collect();
@@ -2692,18 +3206,31 @@ pub fn render_blueprint_svg_string_with_unit(
         });
         let view_edges: Vec<(Vec3, Vec3)> = feature_edges.iter().copied().chain(silhouette).collect();
 
-        svg.push_str(r##"<g stroke="#0f172a" stroke-width="1.35" stroke-linecap="round">"##);
-        for &(a, b) in &view_edges {
-            let x0 = cx + (a.dot(cam.right) - u_mid) * scale;
-            let y0 = cy - (a.dot(cam.up) - v_mid) * scale;
-            let x1 = cx + (b.dot(cam.right) - u_mid) * scale;
-            let y1 = cy - (b.dot(cam.up) - v_mid) * scale;
-            if (x1 - x0).hypot(y1 - y0) > 0.3 {
-                svg.push_str(&format!(
-                    r#"<line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#
-                ));
+        let (visible_edges, hidden_edges) = clip_edges_hlr(mesh, cam, &view_edges);
+        let emit_edge_list = |svg: &mut String, list: &[(Vec3, Vec3)]| {
+            for &(a, b) in list {
+                let x0 = cx + (a.dot(cam.right) - u_mid) * scale;
+                let y0 = cy - (a.dot(cam.up) - v_mid) * scale;
+                let x1 = cx + (b.dot(cam.right) - u_mid) * scale;
+                let y1 = cy - (b.dot(cam.up) - v_mid) * scale;
+                if (x1 - x0).hypot(y1 - y0) > 0.3 {
+                    svg.push_str(&format!(
+                        r#"<line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#
+                    ));
+                }
             }
+        };
+        // Orthographic engineering panels show occluded interior features as light dashed hidden
+        // lines; the isometric 3/4 panel hides occluded segments cleanly (#146).
+        if dims.is_some() && !hidden_edges.is_empty() {
+            svg.push_str(
+                r##"<g stroke="#94a3b8" stroke-width="0.85" stroke-dasharray="4,3" stroke-linecap="round">"##,
+            );
+            emit_edge_list(&mut svg, &hidden_edges);
+            svg.push_str("</g>\n");
         }
+        svg.push_str(r##"<g stroke="#0f172a" stroke-width="1.35" stroke-linecap="round">"##);
+        emit_edge_list(&mut svg, &visible_edges);
         svg.push_str("</g>\n");
 
         // Automatic engineering dimension callouts on orthographic views
@@ -2730,6 +3257,25 @@ pub fn render_blueprint_svg_string_with_unit(
                     dx + 5.0, dx + 5.0, dx + 8.0, 0.5 * (min_y + max_y) + 4.0
                 ));
             }
+            if let Some(ref feats) = extracted_bores {
+                let bores: Vec<&crate::features::CylindricalFeature> = feats
+                    .cylinders
+                    .iter()
+                    .filter(|c| c.kind == "bore" && c.arc_deg >= 175.0)
+                    .collect();
+                let frame = BlueprintViewFrame {
+                    cam,
+                    vx: *vx,
+                    vy: *vy,
+                    vw: *vw,
+                    cx,
+                    cy,
+                    u_mid,
+                    v_mid,
+                    scale,
+                };
+                emit_view_feature_callouts(&mut svg, &bores, &frame, &opts.fit_callouts);
+            }
         }
     }
 
@@ -2737,6 +3283,11 @@ pub fn render_blueprint_svg_string_with_unit(
     let wt_str = if inv.watertight && inv.non_manifold_edges == 0 { "WATERTIGHT (NM=0)" } else { "NON-MANIFOLD" };
     let esc_title = title.replace('&', "&amp;").replace('<', "&lt;");
     let version = env!("CARGO_PKG_VERSION");
+    let vol_str = if inv.volume > 0.0 && inv.volume < 0.01 {
+        format!("{:.3e}", inv.volume)
+    } else {
+        format!("{:.4}", inv.volume)
+    };
     svg.push_str(&format!(
         r##"<g font-family="ui-monospace, Menlo, monospace">
 <rect x="615" y="795" width="555" height="75" fill="#ffffff" stroke="#1e293b" stroke-width="1.5"/>
@@ -2745,15 +3296,302 @@ pub fn render_blueprint_svg_string_with_unit(
 <text x="628" y="815" font-size="14" font-weight="700" fill="#0f172a">PART: {esc_title}</text>
 <text x="1158" y="815" text-anchor="end" font-size="12" font-weight="700" fill="#2563eb">SCULTA v{version} CAD</text>
 <text x="628" y="844" font-size="11" fill="#334155">SIZE: {:.3} x {:.3} x {:.3} {unit_sym}</text>
-<text x="628" y="861" font-size="11" fill="#334155">VOL:  {:.4} {unit_sym}^3  |  GENUS: {}</text>
+<text x="628" y="861" font-size="11" fill="#334155">VOL:  {vol_str} {unit_sym}^3  |  GENUS: {}</text>
 <text x="912" y="844" font-size="11" fill="#334155">MESH: V={} F={}</text>
 <text x="912" y="861" font-size="11" font-weight="700" fill="#059669">{wt_str}</text>
 </g>
 </svg>
 "##,
-        sz.x, sz.y, sz.z, inv.volume, inv.genus, inv.verts, inv.faces
+        sz.x, sz.y, sz.z, inv.genus, inv.verts, inv.faces
     ));
     Ok(svg)
+}
+
+type EdgeSegments = Vec<(Vec3, Vec3)>;
+
+/// Exact analytic orthographic hidden-line removal (#146): clips each 3D edge against all mesh
+/// triangles in 2D projected space using exact linear depth-interval subtraction and a 32x32
+/// spatial grid, returning `(visible_segments, hidden_segments)`.
+fn clip_edges_hlr(
+    mesh: &PolyMesh,
+    cam: &OrthoCam,
+    edges: &[(Vec3, Vec3)],
+) -> (EdgeSegments, EdgeSegments) {
+    if edges.is_empty() || mesh.faces.is_empty() || mesh.faces.len() > 100_000 {
+        return (edges.to_vec(), Vec::new());
+    }
+    let mut proj_v: Vec<[f64; 3]> = Vec::with_capacity(mesh.verts.len());
+    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut d_min, mut d_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in &mesh.verts {
+        let u = p.dot(cam.right);
+        let v = p.dot(cam.up);
+        let d = p.dot(cam.fwd);
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+        d_min = d_min.min(d);
+        d_max = d_max.max(d);
+        proj_v.push([u, v, d]);
+    }
+    let u_span = (u_max - u_min).max(1e-6);
+    let v_span = (v_max - v_min).max(1e-6);
+    let d_span = (d_max - d_min).max(1e-6);
+    let area_eps = 1e-12 * u_span * v_span;
+    let z_eps = (1e-4 * d_span).max(1e-7);
+
+    struct HlrTri {
+        p: [[f64; 2]; 3],
+        z0: f64,
+        dz_du: f64,
+        dz_dv: f64,
+        u_min: f64,
+        u_max: f64,
+        v_min: f64,
+        v_max: f64,
+        z_min: f64,
+    }
+
+    let mut tris: Vec<HlrTri> = Vec::with_capacity(mesh.faces.len() * 2);
+    for fi in 0..mesh.faces.len() {
+        for [i0, i1, i2] in mesh.triangulate_face(fi) {
+            let a = proj_v[i0];
+            let mut b = proj_v[i1];
+            let mut c = proj_v[i2];
+            let mut e1 = [b[0] - a[0], b[1] - a[1]];
+            let mut e2 = [c[0] - a[0], c[1] - a[1]];
+            let mut area2 = e1[0] * e2[1] - e1[1] * e2[0];
+            if area2.abs() <= area_eps {
+                continue;
+            }
+            if area2 < 0.0 {
+                std::mem::swap(&mut b, &mut c);
+                std::mem::swap(&mut e1, &mut e2);
+                area2 = -area2;
+            }
+            let inv_a = 1.0 / area2;
+            let dz1 = b[2] - a[2];
+            let dz2 = c[2] - a[2];
+            let dz_du = (dz1 * e2[1] - dz2 * e1[1]) * inv_a;
+            let dz_dv = (-dz1 * e2[0] + dz2 * e1[0]) * inv_a;
+            tris.push(HlrTri {
+                p: [[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]],
+                z0: a[2],
+                dz_du,
+                dz_dv,
+                u_min: a[0].min(b[0]).min(c[0]),
+                u_max: a[0].max(b[0]).max(c[0]),
+                v_min: a[1].min(b[1]).min(c[1]),
+                v_max: a[1].max(b[1]).max(c[1]),
+                z_min: a[2].min(b[2]).min(c[2]),
+            });
+        }
+    }
+    if tris.is_empty() {
+        return (edges.to_vec(), Vec::new());
+    }
+    // Visit triangles nearest first so each cell stops as soon as triangles lie behind
+    // the edge and fully occluded edges exit early (preserving exact interval unions).
+    tris.sort_unstable_by(|a, b| a.z_min.total_cmp(&b.z_min));
+
+    const GRID: usize = 32;
+    let inv_u = (GRID as f64) / u_span;
+    let inv_v = (GRID as f64) / v_span;
+    let cell_u =
+        |u: f64| (((u - u_min) * inv_u).floor() as isize).clamp(0, (GRID - 1) as isize) as usize;
+    let cell_v =
+        |v: f64| (((v - v_min) * inv_v).floor() as isize).clamp(0, (GRID - 1) as isize) as usize;
+    let mut cells: Vec<Vec<u32>> = vec![Vec::new(); GRID * GRID];
+    for (ti, t) in tris.iter().enumerate() {
+        let cu0 = cell_u(t.u_min);
+        let cu1 = cell_u(t.u_max);
+        let cv0 = cell_v(t.v_min);
+        let cv1 = cell_v(t.v_max);
+        for cy in cv0..=cv1 {
+            let row = cy * GRID;
+            for cx in cu0..=cu1 {
+                cells[row + cx].push(ti as u32);
+            }
+        }
+    }
+
+    let mut seen: Vec<u32> = vec![0; tris.len()];
+    let mut stamp: u32 = 0;
+    let mut occluded: Vec<(f64, f64)> = Vec::with_capacity(16);
+    let mut exact_cover: Vec<(f64, f64)> = Vec::with_capacity(8);
+    let mut visible_out: Vec<(Vec3, Vec3)> = Vec::with_capacity(edges.len());
+    let mut hidden_out: Vec<(Vec3, Vec3)> = Vec::new();
+
+    for &(a3, b3) in edges {
+        let pa = [a3.dot(cam.right), a3.dot(cam.up), a3.dot(cam.fwd)];
+        let pb = [b3.dot(cam.right), b3.dot(cam.up), b3.dot(cam.fwd)];
+        let du = pb[0] - pa[0];
+        let dv = pb[1] - pa[1];
+        let dd = pb[2] - pa[2];
+        if du * du + dv * dv <= 1e-18 {
+            continue;
+        }
+        let eu_min = pa[0].min(pb[0]);
+        let eu_max = pa[0].max(pb[0]);
+        let ev_min = pa[1].min(pb[1]);
+        let ev_max = pa[1].max(pb[1]);
+        let ez_max = pa[2].max(pb[2]);
+
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            seen.fill(0);
+            stamp = 1;
+        }
+        occluded.clear();
+        exact_cover.clear();
+
+        let cu0 = cell_u(eu_min);
+        let cu1 = cell_u(eu_max);
+        let cv0 = cell_v(ev_min);
+        let cv1 = cell_v(ev_max);
+        'cells: for cy in cv0..=cv1 {
+            let row = cy * GRID;
+            for cx in cu0..=cu1 {
+                for &ti_u32 in &cells[row + cx] {
+                    let ti = ti_u32 as usize;
+                    if seen[ti] == stamp {
+                        continue;
+                    }
+                    seen[ti] = stamp;
+                    let t = &tris[ti];
+                    // Triangles inside each cell are ordered by ascending `z_min`.
+                    if t.z_min >= ez_max - z_eps {
+                        break;
+                    }
+                    if t.u_max < eu_min
+                        || t.u_min > eu_max
+                        || t.v_max < ev_min
+                        || t.v_min > ev_max
+                    {
+                        continue;
+                    }
+                    // 2D Cyrus-Beck clip of segment pa -> pb against CCW triangle t.p.
+                    let mut t_lo = 0.0f64;
+                    let mut t_hi = 1.0f64;
+                    let mut outside = false;
+                    for k in 0..3 {
+                        let q0 = t.p[k];
+                        let q1 = t.p[(k + 1) % 3];
+                        let nx = -(q1[1] - q0[1]);
+                        let ny = q1[0] - q0[0];
+                        let num = (pa[0] - q0[0]) * nx + (pa[1] - q0[1]) * ny;
+                        let den = du * nx + dv * ny;
+                        if den.abs() <= 1e-14 {
+                            if num < -1e-12 {
+                                outside = true;
+                                break;
+                            }
+                        } else {
+                            let th = -num / den;
+                            if den > 0.0 {
+                                t_lo = t_lo.max(th);
+                            } else {
+                                t_hi = t_hi.min(th);
+                            }
+                            if t_lo >= t_hi - 1e-7 {
+                                outside = true;
+                                break;
+                            }
+                        }
+                    }
+                    if outside || t_lo >= t_hi - 1e-7 {
+                        continue;
+                    }
+                    // Linear depth difference dz(t) = z_edge(t) - z_tri(u(t), v(t)) > z_eps => occluded.
+                    let dz_at = |s: f64| -> f64 {
+                        let u = pa[0] + s * du;
+                        let v = pa[1] + s * dv;
+                        let ze = pa[2] + s * dd;
+                        let zt = t.z0 + t.dz_du * (u - t.p[0][0]) + t.dz_dv * (v - t.p[0][1]);
+                        ze - zt
+                    };
+                    let dz0 = dz_at(t_lo);
+                    let dz1 = dz_at(t_hi);
+                    let interval = if dz0 > z_eps && dz1 > z_eps {
+                        Some((t_lo, t_hi))
+                    } else if dz0 > z_eps && dz1 <= z_eps {
+                        let tc = t_lo + (t_hi - t_lo) * ((dz0 - z_eps) / (dz0 - dz1));
+                        (tc > t_lo + 1e-7).then_some((t_lo, tc))
+                    } else if dz0 <= z_eps && dz1 > z_eps {
+                        let tc = t_lo + (t_hi - t_lo) * ((z_eps - dz0) / (dz1 - dz0));
+                        (t_hi > tc + 1e-7).then_some((tc, t_hi))
+                    } else {
+                        None
+                    };
+                    if let Some((s, e)) = interval {
+                        occluded.push((s, e));
+                        // Track exact disjoint union of intervals in [0, 1]; once the exact union
+                        // reaches [0.0, 1.0], no later interval can alter the merged [0.0, 1.0] span.
+                        if s <= 0.0 && e >= 1.0 {
+                            exact_cover.clear();
+                            exact_cover.push((0.0, 1.0));
+                            break 'cells;
+                        }
+                        let mut ns = s;
+                        let mut ne = e;
+                        let mut pos = 0usize;
+                        while pos < exact_cover.len() && exact_cover[pos].1 < ns {
+                            pos += 1;
+                        }
+                        let mut end = pos;
+                        while end < exact_cover.len() && exact_cover[end].0 <= ne {
+                            ns = ns.min(exact_cover[end].0);
+                            ne = ne.max(exact_cover[end].1);
+                            end += 1;
+                        }
+                        exact_cover.splice(pos..end, std::iter::once((ns, ne)));
+                        if exact_cover.len() == 1
+                            && exact_cover[0].0 <= 0.0
+                            && exact_cover[0].1 >= 1.0
+                        {
+                            break 'cells;
+                        }
+                    }
+                }
+            }
+        }
+
+        if occluded.is_empty() {
+            visible_out.push((a3, b3));
+            continue;
+        }
+        occluded.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+        let mut cur = 0.0f64;
+        let mut m_start = occluded[0].0;
+        let mut m_end = occluded[0].1;
+        for &(s, e) in occluded.iter().skip(1) {
+            if s <= m_end + 1e-5 {
+                m_end = m_end.max(e);
+            } else {
+                if m_start > cur + 1e-5 {
+                    visible_out.push((a3.lerp(b3, cur), a3.lerp(b3, m_start)));
+                }
+                if m_end > m_start + 1e-5 {
+                    hidden_out.push((a3.lerp(b3, m_start), a3.lerp(b3, m_end)));
+                }
+                cur = m_end;
+                m_start = s;
+                m_end = e;
+            }
+        }
+        if m_start > cur + 1e-5 {
+            visible_out.push((a3.lerp(b3, cur), a3.lerp(b3, m_start)));
+        }
+        if m_end > m_start + 1e-5 {
+            hidden_out.push((a3.lerp(b3, m_start), a3.lerp(b3, m_end)));
+        }
+        if 1.0 > m_end + 1e-5 {
+            visible_out.push((a3.lerp(b3, m_end), b3));
+        }
+    }
+    (visible_out, hidden_out)
 }
 
 /// Export a crisp vector 1200x900 orthographic + isometric SVG technical blueprint to disk (in metres).
@@ -2769,7 +3607,19 @@ pub fn write_blueprint_svg_with_unit(
     path: &Path,
     unit: crate::units::Unit,
 ) -> Result<(), String> {
-    let svg = render_blueprint_svg_string_with_unit(mesh, title, unit)?;
+    write_blueprint_svg_with_options(mesh, title, path, unit, &BlueprintOptions::default())
+}
+
+/// Export a crisp vector 1200x900 orthographic + isometric SVG technical blueprint to disk,
+/// labeling dimensions and volume with `unit` and optional bore/bolt-circle callouts.
+pub fn write_blueprint_svg_with_options(
+    mesh: &PolyMesh,
+    title: &str,
+    path: &Path,
+    unit: crate::units::Unit,
+    opts: &BlueprintOptions,
+) -> Result<(), String> {
+    let svg = render_blueprint_svg_string_with_options(mesh, title, unit, opts)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut bw = BufWriter::new(f);
     bw.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;

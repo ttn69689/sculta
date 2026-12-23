@@ -255,10 +255,21 @@ fn obj_line_strip_comment(line: &str) -> &str {
 /// Global vertex indices (including negative relative indices) are resolved across the entire
 /// file as required by the Wavefront OBJ specification.
 pub fn read_obj_parts(bytes: &[u8]) -> Result<Vec<(String, PolyMesh)>, String> {
+    read_obj_parts_with_opts(bytes, None)
+}
+
+/// Import a Wavefront `.obj` file as separate named parts with an optional `yup` axis override.
+pub fn read_obj_parts_with_opts(
+    bytes: &[u8],
+    yup: Option<bool>,
+) -> Result<Vec<(String, PolyMesh)>, String> {
     if bytes.len() > MAX_IMPORT_BYTES {
         return Err(format!("OBJ exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
     }
     let text = std::str::from_utf8(bytes).map_err(|e| format!("OBJ invalid UTF-8: {e}"))?;
+    let convert_yup = yup
+        .or_else(|| crate::import::detect_obj_yup_header(text))
+        .unwrap_or(false);
 
     let mut raw_verts: Vec<Vec3> = Vec::new();
     let mut parts_raw: Vec<(String, Vec<SmallVec<[usize; 4]>>)> = Vec::new();
@@ -267,7 +278,7 @@ pub fn read_obj_parts(bytes: &[u8]) -> Result<Vec<(String, PolyMesh)>, String> {
     let mut current_faces: Vec<SmallVec<[usize; 4]>> = Vec::new();
     let mut total_faces = 0usize;
 
-    let mut lines = text.lines();
+    let mut lines = crate::import::obj_lines(text);
     let mut continued = String::new();
     while let Some(line) = lines.next() {
         let mut l = obj_line_strip_comment(line);
@@ -314,7 +325,12 @@ pub fn read_obj_parts(bytes: &[u8]) -> Result<Vec<(String, PolyMesh)>, String> {
                 if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                     return Err("OBJ contains non-finite vertex coordinate".into());
                 }
-                raw_verts.push(Vec3::new(x, y, z));
+                let p = if convert_yup {
+                    Vec3::new(x, -z, y)
+                } else {
+                    Vec3::new(x, y, z)
+                };
+                raw_verts.push(p);
             }
             "o" => {
                 saw_o_tag = true;

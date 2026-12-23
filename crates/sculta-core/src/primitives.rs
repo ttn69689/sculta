@@ -1142,7 +1142,7 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
         })
         .collect();
     let mut m = PolyMesh::new();
-    let rings = add_sweep_rings(&mut m, points, closed, Vec3::Y, "tube", &|_| circle.clone())?;
+    let rings = add_sweep_rings(&mut m, points, closed, Vec3::Y, None, "tube", &|_| circle.clone())?;
 
     let seg_count = if closed { n } else { n - 1 };
     let mut seg_face_ranges: Vec<(usize, usize, Vec3, Vec3)> = Vec::with_capacity(seg_count);
@@ -1339,7 +1339,9 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
     let top_f: smallvec::SmallVec<[usize; 4]> = top.iter().copied().collect();
     m.add_face(top_f, op_id, Some("top"));
     m.ensure_outward_winding();
-    for fi in 0..m.faces.len() {
+    let (z_lo, z_hi) = if z0 <= z1 { (z0, z1) } else { (z1, z0) };
+    crate::curves::tag_extrude_2d_loop_surfaces(&mut m, &pts, 0, z_lo, z_hi);
+    for fi in n..m.faces.len() {
         let fnrm = m.face_normal(fi);
         if fnrm.len_sq() > 0.5 {
             let p0 = m.verts[m.faces[fi].verts[0]];
@@ -1563,6 +1565,35 @@ fn align_ring_to_prev(prev: &[(f64, f64)], curr: &mut [(f64, f64)]) {
     curr.rotate_left(best_shift);
 }
 
+/// Axial interpolation mode between loft cross-section stations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoftInterp {
+    /// Piecewise-linear facets directly between station rings (default).
+    #[default]
+    Linear,
+    /// Shape-preserving Fritsch-Carlson monotone piecewise cubic Hermite interpolation (C1, zero overshoot).
+    Pchip,
+    /// Natural cubic spline interpolation (C2 continuous across stations).
+    Spline,
+}
+
+impl LoftInterp {
+    /// Parse a loft interpolation mode name (`linear`, `pchip`, `spline`/`cubic`).
+    ///
+    /// # Errors
+    /// Returns an error string on unrecognized names.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linear" | "none" => Ok(Self::Linear),
+            "pchip" | "hermite" | "monotone" => Ok(Self::Pchip),
+            "spline" | "cubic" | "natural" => Ok(Self::Spline),
+            other => Err(format!(
+                "unknown loft interp '{other}' (expected \"linear\", \"pchip\", or \"spline\")"
+            )),
+        }
+    }
+}
+
 /// Watertight loft interpolating arbitrary 2D cross-section polygons across elevations `(z, poly_2d)`.
 pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -> Result<PolyMesh, String> {
     make_loft_ext(sections, segs, 0.0, true, op_id)
@@ -1576,6 +1607,20 @@ pub fn make_loft_ext(
     segs: usize,
     thickness: f64,
     align: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    make_loft_interp(sections, segs, thickness, align, LoftInterp::Linear, 1, op_id)
+}
+
+/// Watertight loft with optional smooth axial interpolation (`LoftInterp::Pchip` or `LoftInterp::Spline`)
+/// resampling `steps` subdivisions per span between station elevations.
+pub fn make_loft_interp(
+    sections: &[(f64, Vec<(f64, f64)>)],
+    segs: usize,
+    thickness: f64,
+    align: bool,
+    interp: LoftInterp,
+    steps: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
     if sections.len() < 2 {
@@ -1627,6 +1672,13 @@ pub fn make_loft_ext(
             }
         }
         rings_2d.push((*z, resampled));
+    }
+
+    if interp != LoftInterp::Linear && rings_2d.len() >= 2 {
+        let sub = steps.clamp(1, 64);
+        if sub > 1 {
+            rings_2d = interpolate_loft_rings(&rings_2d, interp, sub);
+        }
     }
 
     if thickness > 1e-9 {
@@ -1749,6 +1801,177 @@ pub fn make_loft_ext(
     m.ensure_outward_winding();
     tag_sweep_or_loft_planar_surfaces(&mut m);
     Ok(m)
+}
+
+/// Compute Fritsch-Carlson monotone piecewise cubic Hermite slopes `m[i]` for non-uniform knots `x[i]`.
+fn pchip_slopes(xs: &[f64], ys: &[f64]) -> Vec<f64> {
+    let n = xs.len();
+    if n < 2 {
+        return vec![0.0; n];
+    }
+    let mut h = Vec::with_capacity(n - 1);
+    let mut d = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let hi = xs[i + 1] - xs[i];
+        h.push(hi);
+        d.push((ys[i + 1] - ys[i]) / hi);
+    }
+    if n == 2 {
+        return vec![d[0], d[0]];
+    }
+    let mut m = vec![0.0; n];
+    for i in 1..(n - 1) {
+        if d[i - 1] * d[i] > 0.0 {
+            let w1 = 2.0 * h[i] + h[i - 1];
+            let w2 = h[i] + 2.0 * h[i - 1];
+            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+        }
+    }
+    let end_slope = |h0: f64, h1: f64, d0: f64, d1: f64| -> f64 {
+        let mut s = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+        if s * d0 <= 0.0 {
+            s = 0.0;
+        } else if d0 * d1 <= 0.0 && s.abs() > 3.0 * d0.abs() {
+            s = 3.0 * d0;
+        }
+        s
+    };
+    m[0] = end_slope(h[0], h[1], d[0], d[1]);
+    m[n - 1] = end_slope(h[n - 2], h[n - 3], d[n - 2], d[n - 3]);
+    m
+}
+
+/// Compute natural cubic spline second derivatives `c[i]` (with `c[0] = c[n-1] = 0`) for knots `xs`.
+fn natural_cubic_second_derivs(xs: &[f64], ys: &[f64]) -> Vec<f64> {
+    let n = xs.len();
+    if n <= 2 {
+        return vec![0.0; n];
+    }
+    let mut h = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        h.push(xs[i + 1] - xs[i]);
+    }
+    let m = n - 2;
+    let mut diag = vec![0.0; m];
+    let mut upper = vec![0.0; m];
+    let mut lower = vec![0.0; m];
+    let mut rhs = vec![0.0; m];
+    for i in 0..m {
+        let k = i + 1;
+        lower[i] = h[k - 1];
+        diag[i] = 2.0 * (h[k - 1] + h[k]);
+        upper[i] = h[k];
+        rhs[i] = 6.0 * ((ys[k + 1] - ys[k]) / h[k] - (ys[k] - ys[k - 1]) / h[k - 1]);
+    }
+    // Thomas algorithm for diagonally dominant tridiagonal system
+    for i in 1..m {
+        let f = lower[i] / diag[i - 1];
+        diag[i] -= f * upper[i - 1];
+        rhs[i] -= f * rhs[i - 1];
+    }
+    let mut c = vec![0.0; n];
+    c[n - 2] = rhs[m - 1] / diag[m - 1];
+    for i in (0..(m - 1)).rev() {
+        c[i + 1] = (rhs[i] - upper[i] * c[i + 2]) / diag[i];
+    }
+    c
+}
+
+fn eval_hermite(y0: f64, y1: f64, m0: f64, m1: f64, h: f64, t: f64) -> f64 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1
+}
+
+fn eval_cubic_spline(y0: f64, y1: f64, c0: f64, c1: f64, h: f64, t: f64) -> f64 {
+    let a = 1.0 - t;
+    let b = t;
+    a * y0 + b * y1 + ((a * a * a - a) * c0 + (b * b * b - b) * c1) * (h * h) / 6.0
+}
+
+fn interpolate_loft_rings(
+    stations: &[(f64, Vec<(f64, f64)>)],
+    interp: LoftInterp,
+    steps: usize,
+) -> Vec<(f64, Vec<(f64, f64)>)> {
+    let m = stations.len();
+    let segs = stations[0].1.len();
+    let zs: Vec<f64> = stations.iter().map(|(z, _)| *z).collect();
+
+    // Precompute per-vertex X and Y spline coefficients across all stations.
+    let mut x_vals = vec![0.0; m];
+    let mut y_vals = vec![0.0; m];
+    let mut x_coeff: Vec<Vec<f64>> = Vec::with_capacity(segs);
+    let mut y_coeff: Vec<Vec<f64>> = Vec::with_capacity(segs);
+    for vi in 0..segs {
+        for (si, (_, ring)) in stations.iter().enumerate() {
+            x_vals[si] = ring[vi].0;
+            y_vals[si] = ring[vi].1;
+        }
+        match interp {
+            LoftInterp::Pchip => {
+                x_coeff.push(pchip_slopes(&zs, &x_vals));
+                y_coeff.push(pchip_slopes(&zs, &y_vals));
+            }
+            LoftInterp::Spline => {
+                x_coeff.push(natural_cubic_second_derivs(&zs, &x_vals));
+                y_coeff.push(natural_cubic_second_derivs(&zs, &y_vals));
+            }
+            LoftInterp::Linear => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity((m - 1) * steps + 1);
+    for s in 0..(m - 1) {
+        out.push(stations[s].clone());
+        let z0 = zs[s];
+        let z1 = zs[s + 1];
+        let h = z1 - z0;
+        for step in 1..steps {
+            let t = (step as f64) / (steps as f64);
+            let z = z0 + t * h;
+            let mut ring = Vec::with_capacity(segs);
+            for vi in 0..segs {
+                let (x0, y0) = stations[s].1[vi];
+                let (x1, y1) = stations[s + 1].1[vi];
+                let (x, y) = match interp {
+                    LoftInterp::Pchip => (
+                        eval_hermite(x0, x1, x_coeff[vi][s], x_coeff[vi][s + 1], h, t),
+                        eval_hermite(y0, y1, y_coeff[vi][s], y_coeff[vi][s + 1], h, t),
+                    ),
+                    LoftInterp::Spline => (
+                        eval_cubic_spline(x0, x1, x_coeff[vi][s], x_coeff[vi][s + 1], h, t),
+                        eval_cubic_spline(y0, y1, y_coeff[vi][s], y_coeff[vi][s + 1], h, t),
+                    ),
+                    LoftInterp::Linear => (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t),
+                };
+                ring.push((x, y));
+            }
+            // Guard against cubic overshoot collapsing or inverting a ring.
+            let area2: f64 = (0..segs)
+                .map(|i| {
+                    let (ax, ay) = ring[i];
+                    let (bx, by) = ring[(i + 1) % segs];
+                    ax * by - bx * ay
+                })
+                .sum();
+            if !area2.is_finite() || area2 <= 1e-12 {
+                ring.clear();
+                for vi in 0..segs {
+                    let (x0, y0) = stations[s].1[vi];
+                    let (x1, y1) = stations[s + 1].1[vi];
+                    ring.push((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t));
+                }
+            }
+            out.push((z, ring));
+        }
+    }
+    out.push(stations[m - 1].clone());
+    out
 }
 
 /// Watertight thickened 3D parametric surface sheet built from a `rows x cols` grid of 3D points.
@@ -1894,6 +2117,17 @@ pub fn make_sheet(
         }
     }
 
+    // Collapse degenerate grid edges (e.g. triangular sheets passed as `[[p, q], [r, r]]`) so no
+    // zero-area rim sliver or duplicate apex vertices are left behind (#832).
+    let has_degenerate_edge = (0..rows).any(|r| {
+        (0..n_u).any(|c| (grid[r][c] - grid[r][(c + 1) % cols]).len_sq() < 1e-24)
+    }) || (0..(rows - 1)).any(|r| {
+        (0..cols).any(|c| (grid[r][c] - grid[r + 1][c]).len_sq() < 1e-24)
+    });
+    if has_degenerate_edge {
+        m.weld_and_clean((thickness * 1e-6).min(1e-9));
+    }
+
     m.ensure_outward_winding();
     Ok(m)
 }
@@ -2002,6 +2236,22 @@ pub fn make_sweep(
     closed: bool,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    make_sweep_with_up(profile_2d, path, closed, None, op_id)
+}
+
+/// Watertight 3D rail sweep with an optional fixed reference `up` direction.
+///
+/// When `up` is `None`, the cross-section follows the path by parallel transport.
+/// When `up` is `Some(dir)`, at every point the cross-section's second (`Y`) axis stays in the
+/// plane spanned by the path tangent and `dir` (and its first `X` axis stays perpendicular to
+/// `dir`), keeping handrails, fascias, and ramp kerbs upright on paths that turn and climb.
+pub fn make_sweep_with_up(
+    profile_2d: &[(f64, f64)],
+    path: &[Vec3],
+    closed: bool,
+    up: Option<Vec3>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if profile_2d.len() < 3 {
         return Err("sweep requires a 2D profile with at least 3 points".into());
     }
@@ -2036,7 +2286,7 @@ pub fn make_sweep(
 
     let n = path.len();
     let mut m = PolyMesh::new();
-    let rings = add_sweep_rings(&mut m, path, closed, Vec3::Z, "sweep", &|_| prof.clone())?;
+    let rings = add_sweep_rings(&mut m, path, closed, Vec3::Z, up, "sweep", &|_| prof.clone())?;
 
     let seg_count = if closed { n } else { n - 1 };
     for i in 0..seg_count {
@@ -2369,6 +2619,7 @@ pub(crate) fn add_sweep_rings(
     path: &[Vec3],
     closed: bool,
     up: Vec3,
+    fixed_up: Option<Vec3>,
     what: &str,
     section: &dyn Fn(usize) -> Vec<(f64, f64)>,
 ) -> Result<Vec<Vec<usize>>, String> {
@@ -2382,47 +2633,75 @@ pub(crate) fn add_sweep_rings(
         }
         dirs.push(d);
     }
-    // `normal` turned by the minimal rotation from direction `from` to `to` (None if parallel).
-    let turn = |normal: Vec3, from: Vec3, to: Vec3| {
-        let axis = from.cross(to);
-        let sin_a = axis.len();
-        let angle = sin_a.atan2(from.dot(to).clamp(-1.0, 1.0));
-        (sin_a > 1e-9).then(|| rodrigues(normal, axis / sin_a, angle).normalized())
-    };
-    // The first frame is built for the direction at point 0 and turned onto the first segment. On a
-    // closed path that direction is `p[1] - p[n-1]`, which keeps the profile's roll against the loop.
-    let seed = if closed { (path[1] - path[n - 1]).normalized() } else { dirs[0] };
-    let seed = if seed.len_sq() < 1e-12 { dirs[0] } else { seed };
-    let mut normal = if seed.dot(up).abs() < 0.9 {
-        seed.cross(up).normalized()
-    } else {
-        seed.cross(Vec3::X).normalized()
-    };
-    normal = turn(normal, seed, dirs[0]).unwrap_or(normal);
-    let mut binormal = dirs[0].cross(normal).normalized();
-    let mut frames = Vec::with_capacity(seg_count);
-    frames.push((normal, binormal));
-    for k in 1..seg_count {
-        if let Some(turned) = turn(normal, dirs[k - 1], dirs[k]) {
-            normal = turned;
-            binormal = dirs[k].cross(normal).normalized();
+
+    let upright = match fixed_up {
+        Some(raw) => {
+            if !raw.is_finite() || raw.len_sq() <= 1e-12 {
+                return Err(format!("{what}: up vector must be finite and non-zero"));
+            }
+            Some((raw, raw.normalized()))
         }
+        None => None,
+    };
+
+    let mut frames = Vec::with_capacity(seg_count);
+    if let Some((up_raw, up_dir)) = upright {
+        for (k, &d) in dirs.iter().enumerate() {
+            let side = d.cross(up_dir);
+            if side.len() <= 1e-6 {
+                let (a, b) = (path[k], path[(k + 1) % n]);
+                return Err(format!(
+                    "{what}: path segment from ({}, {}, {}) to ({}, {}, {}) is parallel to up=({}, {}, {})",
+                    a.x, a.y, a.z, b.x, b.y, b.z, up_raw.x, up_raw.y, up_raw.z
+                ));
+            }
+            let normal = side.normalized();
+            let binormal = normal.cross(d).normalized();
+            frames.push((normal, binormal));
+        }
+    } else {
+        // `normal` turned by the minimal rotation from direction `from` to `to` (None if parallel).
+        let turn = |normal: Vec3, from: Vec3, to: Vec3| {
+            let axis = from.cross(to);
+            let sin_a = axis.len();
+            let angle = sin_a.atan2(from.dot(to).clamp(-1.0, 1.0));
+            (sin_a > 1e-9).then(|| rodrigues(normal, axis / sin_a, angle).normalized())
+        };
+        // The first frame is built for the direction at point 0 and turned onto the first segment. On a
+        // closed path that direction is `p[1] - p[n-1]`, which keeps the profile's roll against the loop.
+        let seed = if closed { (path[1] - path[n - 1]).normalized() } else { dirs[0] };
+        let seed = if seed.len_sq() < 1e-12 { dirs[0] } else { seed };
+        let mut normal = if seed.dot(up).abs() < 0.9 {
+            seed.cross(up).normalized()
+        } else {
+            seed.cross(Vec3::X).normalized()
+        };
+        normal = turn(normal, seed, dirs[0]).unwrap_or(normal);
+        let mut binormal = dirs[0].cross(normal).normalized();
         frames.push((normal, binormal));
+        for k in 1..seg_count {
+            if let Some(turned) = turn(normal, dirs[k - 1], dirs[k]) {
+                normal = turned;
+                binormal = dirs[k].cross(normal).normalized();
+            }
+            frames.push((normal, binormal));
+        }
     }
 
     let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(n);
     for (i, &origin) in path.iter().enumerate() {
         // The ring comes from the segment leaving the point; an open path's last point has none.
         let k = if closed || i + 1 < n { i } else { i - 1 };
-        let incoming = if closed {
-            Some(dirs[(i + n - 1) % n])
+        let incoming_idx = if closed {
+            Some((i + n - 1) % n)
         } else if i > 0 && i + 1 < n {
-            Some(dirs[i - 1])
+            Some(i - 1)
         } else {
             None
         };
         let mut miter = None;
-        if let Some(d_in) = incoming {
+        if let Some(k_in) = incoming_idx {
+            let d_in = dirs[k_in];
             let bisector = d_in + dirs[k];
             if 0.5 * bisector.len() < MIN_MITER_COS {
                 return Err(format!(
@@ -2431,18 +2710,59 @@ pub(crate) fn add_sweep_rings(
                 ));
             }
             if d_in.cross(dirs[k]).len() > 1e-9 {
-                miter = Some(bisector.normalized());
+                miter = Some((bisector.normalized(), k_in));
             }
         }
-        let (normal, binormal, dir) = (frames[k].0, frames[k].1, dirs[k]);
-        let ring = section(i).into_iter().map(|(x, y)| match miter {
-            None => origin + normal * x + binormal * y,
-            Some(plane) => {
-                let o = normal * x + binormal * y;
-                origin + o - dir * (o.dot(plane) / dir.dot(plane))
+        let ring: Vec<Vec3> = if let Some((up_raw, up_dir)) = upright {
+            if let Some((plane, k_in)) = miter {
+                let side_bis = plane.cross(up_dir);
+                if side_bis.len() <= 1e-6 {
+                    return Err(format!(
+                        "{what}: miter tangent at ({}, {}, {}) is parallel to up=({}, {}, {})",
+                        origin.x, origin.y, origin.z, up_raw.x, up_raw.y, up_raw.z
+                    ));
+                }
+                let n_bis = side_bis.normalized();
+                let b_bis = n_bis.cross(plane).normalized();
+                let (n_in, b_in) = frames[k_in];
+                let (n_out, b_out) = frames[k];
+                let n_dot_in = n_bis.dot(n_in);
+                let n_dot_out = n_bis.dot(n_out);
+                let b_dot_in = b_bis.dot(b_in);
+                let b_dot_out = b_bis.dot(b_out);
+                if n_dot_in <= 1e-6 || n_dot_out <= 1e-6 || b_dot_in <= 1e-6 || b_dot_out <= 1e-6 {
+                    return Err(format!(
+                        "{what}: turn at ({}, {}, {}) flips the upright frame relative to up=({}, {}, {})",
+                        origin.x, origin.y, origin.z, up_raw.x, up_raw.y, up_raw.z
+                    ));
+                }
+                let n_scale = 2.0 / (n_dot_in + n_dot_out);
+                let b_scale = 2.0 / (b_dot_in + b_dot_out);
+                section(i)
+                    .into_iter()
+                    .map(|(x, y)| origin + n_bis * (x * n_scale) + b_bis * (y * b_scale))
+                    .collect()
+            } else {
+                let (normal, binormal) = frames[k];
+                section(i)
+                    .into_iter()
+                    .map(|(x, y)| origin + normal * x + binormal * y)
+                    .collect()
             }
-        });
-        rings.push(ring.collect());
+        } else {
+            let (normal, binormal, dir) = (frames[k].0, frames[k].1, dirs[k]);
+            section(i)
+                .into_iter()
+                .map(|(x, y)| match miter {
+                    None => origin + normal * x + binormal * y,
+                    Some((plane, _)) => {
+                        let o = normal * x + binormal * y;
+                        origin + o - dir * (o.dot(plane) / dir.dot(plane))
+                    }
+                })
+                .collect()
+        };
+        rings.push(ring);
     }
 
     // A miter that reaches past the far end of its segment makes some cross-section point run
@@ -2451,7 +2771,14 @@ pub(crate) fn add_sweep_rings(
     for k in 0..seg_count {
         let (a, b) = (path[k], path[(k + 1) % n]);
         let min_run = 1e-9 * (b - a).len();
-        if rings[k].iter().zip(&rings[(k + 1) % n]).any(|(p, q)| (*q - *p).dot(dirs[k]) <= min_run) {
+        let ra = &rings[k];
+        let rb = &rings[(k + 1) % n];
+        let count = ra.len().max(rb.len());
+        if (0..count).any(|idx| {
+            let p = ra[idx % ra.len()];
+            let q = rb[idx % rb.len()];
+            (q - p).dot(dirs[k]) <= min_run
+        }) {
             return Err(format!(
                 "{what}: the segment from ({}, {}, {}) to ({}, {}, {}) is too short for the miter joints at its ends, so the sweep self-intersects (lengthen it, soften the turn or shrink the cross-section)",
                 a.x, a.y, a.z, b.x, b.y, b.z
@@ -2464,4 +2791,310 @@ pub(crate) fn add_sweep_rings(
 fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
     let (s, c) = angle.sin_cos();
     v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
+}
+
+/// Solve a 3x3 linear system `A x = b` when well-conditioned (`|det| > 1e-8`).
+fn solve_3x3(a: [[f64; 3]; 3], b: Vec3) -> Option<Vec3> {
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if !det.is_finite() || det.abs() < 1e-8 {
+        return None;
+    }
+    let det_x = b.x * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (b.y * a[2][2] - a[1][2] * b.z)
+        + a[0][2] * (b.y * a[2][1] - a[1][1] * b.z);
+    let det_y = a[0][0] * (b.y * a[2][2] - a[1][2] * b.z)
+        - b.x * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * b.z - b.y * a[2][0]);
+    let det_z = a[0][0] * (a[1][1] * b.z - b.y * a[2][1])
+        - a[0][1] * (a[1][0] * b.z - b.y * a[2][0])
+        + b.x * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    let sol = Vec3::new(det_x / det, det_y / det, det_z / det);
+    sol.is_finite().then_some(sol)
+}
+
+/// Exact mitred unit-thickness offset direction at a corner shared by one or more facets.
+fn facet_miter_dir(unique_normals: &[Vec3], weighted_normal: Vec3) -> Vec3 {
+    const MAX_MITER: f64 = 2.5;
+    let fallback = || {
+        let n = weighted_normal.normalized();
+        if n.len_sq() < 1e-12 {
+            return Vec3::Z;
+        }
+        let mut min_dot = 1.0f64;
+        for &fnrm in unique_normals {
+            let d = n.dot(fnrm);
+            if d > 0.1 {
+                min_dot = min_dot.min(d);
+            }
+        }
+        let miter = (1.0 / min_dot.max(0.4)).clamp(1.0, MAX_MITER);
+        n * miter
+    };
+    match unique_normals {
+        [] => Vec3::Z,
+        [n0] => *n0,
+        [n0, n1] => {
+            let denom = 1.0 + n0.dot(*n1);
+            if denom > 0.2 {
+                let d = (*n0 + *n1) / denom;
+                let len = d.len();
+                if len <= MAX_MITER {
+                    d
+                } else {
+                    d * (MAX_MITER / len)
+                }
+            } else {
+                fallback()
+            }
+        }
+        normals => {
+            // Least-squares plane intersection: minimize sum_i (d . n_i - 1)^2.
+            let mut ata = [[0.0f64; 3]; 3];
+            let mut atb = Vec3::ZERO;
+            for &n in normals {
+                let c = [n.x, n.y, n.z];
+                for r in 0..3 {
+                    for col in 0..3 {
+                        ata[r][col] += c[r] * c[col];
+                    }
+                }
+                atb += n;
+            }
+            if let Some(d) = solve_3x3(ata, atb) {
+                let len = d.len();
+                if len <= MAX_MITER && normals.iter().all(|&n| d.dot(n) > 0.25) {
+                    return d;
+                }
+            }
+            fallback()
+        }
+    }
+}
+
+/// Watertight faceted polyhedral shell built from explicit corner coordinates and polygon faces.
+///
+/// Validates manifold adjacency and consistent winding across every shared edge (naming the
+/// disagreeing face on error). When `thickness` is `Some(t)`, offsets shared corners along exact
+/// mitred fold bisectors and seals open rim edges into a watertight solid; when `thickness` is
+/// `None`, requires the input faces to already form a closed manifold shell. Optional `face_tags`
+/// attach one tag per input face (propagated to both outer and inner sides of thickened shells).
+pub fn make_facets(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    thickness: Option<f64>,
+    offset: f64,
+    face_tags: Option<&[String]>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if points.len() < 3 {
+        return Err(format!(
+            "facets requires at least 3 corner points (got {})",
+            points.len()
+        ));
+    }
+    if faces.is_empty() {
+        return Err("facets requires at least 1 face".into());
+    }
+    if faces.len() > 65_536 {
+        return Err(format!(
+            "facets has too many faces ({} > 65536)",
+            faces.len()
+        ));
+    }
+    if let Some(tags) = face_tags {
+        if tags.len() != faces.len() {
+            return Err(format!(
+                "facets: tags length ({}) must match faces length ({})",
+                tags.len(),
+                faces.len()
+            ));
+        }
+    }
+    for (pi, p) in points.iter().enumerate() {
+        if !p.is_finite() {
+            return Err(format!(
+                "facets: point {pi} contains non-finite coordinates"
+            ));
+        }
+    }
+    if let Some(t) = thickness {
+        if !t.is_finite() || t <= 1e-6 {
+            return Err(format!(
+                "facets: thickness 't' must be finite and > 0 (got {t})"
+            ));
+        }
+    }
+    if !offset.is_finite() {
+        return Err(format!("facets: offset must be finite (got {offset})"));
+    }
+
+    let nv = points.len();
+    let mut face_normals: Vec<Vec3> = Vec::with_capacity(faces.len());
+    let mut dir_edges: std::collections::BTreeMap<(usize, usize), usize> =
+        std::collections::BTreeMap::new();
+    let mut undir_counts: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+        std::collections::BTreeMap::new();
+
+    for (fi, fv) in faces.iter().enumerate() {
+        if fv.len() < 3 {
+            return Err(format!(
+                "facets: face {fi} has {} vertices (need at least 3)",
+                fv.len()
+            ));
+        }
+        for (ci, &vi) in fv.iter().enumerate() {
+            if vi >= nv {
+                return Err(format!(
+                    "facets: face {fi} references point index {vi}, but only {nv} points were provided"
+                ));
+            }
+            if fv[..ci].contains(&vi) {
+                return Err(format!(
+                    "facets: face {fi} repeats vertex index {vi}"
+                ));
+            }
+        }
+        // Newell normal handles arbitrary convex/concave polygons robustly.
+        let mut n = Vec3::ZERO;
+        let k = fv.len();
+        for i in 0..k {
+            let a = points[fv[i]];
+            let b = points[fv[(i + 1) % k]];
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+        }
+        if n.len_sq() < 1e-20 {
+            return Err(format!(
+                "facets: face {fi} is degenerate (zero area or collinear vertices)"
+            ));
+        }
+        face_normals.push(n.normalized());
+
+        for i in 0..k {
+            let u = fv[i];
+            let v = fv[(i + 1) % k];
+            let undir = if u < v { (u, v) } else { (v, u) };
+            let entry = undir_counts.entry(undir).or_default();
+            entry.push(fi);
+            if entry.len() > 2 {
+                return Err(format!(
+                    "facets: non-manifold edge ({}, {}) shared by faces {:?}",
+                    undir.0, undir.1, entry
+                ));
+            }
+            if let Some(&prev_fi) = dir_edges.get(&(u, v)) {
+                return Err(format!(
+                    "facets: face {fi} has inconsistent winding relative to face {prev_fi} across shared edge ({u}, {v}); reverse face {fi}'s vertex order"
+                ));
+            }
+            dir_edges.insert((u, v), fi);
+        }
+    }
+
+    let boundary_edges: Vec<(usize, usize)> = dir_edges
+        .keys()
+        .copied()
+        .filter(|&(u, v)| !dir_edges.contains_key(&(v, u)))
+        .collect();
+
+    let Some(t) = thickness else {
+        if !boundary_edges.is_empty() {
+            return Err(format!(
+                "facets: open surface with {} boundary edge(s) requires thickness 't' (e.g. t=0.2)",
+                boundary_edges.len()
+            ));
+        }
+        let mut m = PolyMesh::new();
+        let mut vmap: Vec<Option<usize>> = vec![None; nv];
+        for (fi, fv) in faces.iter().enumerate() {
+            let mut mapped = smallvec::SmallVec::<[usize; 4]>::with_capacity(fv.len());
+            for &vi in fv {
+                let idx = *vmap[vi].get_or_insert_with(|| m.add_vert(points[vi]));
+                mapped.push(idx);
+            }
+            let tag = face_tags.map(|tags| tags[fi].as_str());
+            m.add_face(mapped, op_id, tag);
+        }
+        if m.signed_volume() < 0.0 {
+            for f in &mut m.faces {
+                f.verts.reverse();
+            }
+        }
+        return Ok(m);
+    };
+
+    // Collect angle-weighted normal + unique incident face normals per corner for exact mitring.
+    let mut v_weighted = vec![Vec3::ZERO; nv];
+    let mut v_unique: Vec<Vec<Vec3>> = vec![Vec::new(); nv];
+    for (fi, fv) in faces.iter().enumerate() {
+        let fnrm = face_normals[fi];
+        let k = fv.len();
+        for ci in 0..k {
+            let vi = fv[ci];
+            let p = points[vi];
+            let prev = points[fv[(ci + k - 1) % k]];
+            let next = points[fv[(ci + 1) % k]];
+            let e1 = (prev - p).normalized();
+            let e2 = (next - p).normalized();
+            let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
+            v_weighted[vi] += fnrm * ang;
+            if !v_unique[vi].iter().any(|u| u.dot(fnrm) > 1.0 - 1e-6) {
+                v_unique[vi].push(fnrm);
+            }
+        }
+    }
+
+    let off = offset.clamp(-1.0, 1.0);
+    let outer_fac = (off + 1.0) * 0.5;
+    let inner_fac = (off - 1.0) * 0.5;
+
+    let mut out = PolyMesh::new();
+    let mut outer_map: Vec<Option<usize>> = vec![None; nv];
+    let mut inner_map: Vec<Option<usize>> = vec![None; nv];
+    for fv in faces {
+        for &vi in fv {
+            if outer_map[vi].is_none() {
+                let disp = facet_miter_dir(&v_unique[vi], v_weighted[vi]) * t;
+                outer_map[vi] = Some(out.add_vert(points[vi] + disp * outer_fac));
+                inner_map[vi] = Some(out.add_vert(points[vi] + disp * inner_fac));
+            }
+        }
+    }
+
+    for (fi, fv) in faces.iter().enumerate() {
+        let mut ov = smallvec::SmallVec::<[usize; 4]>::with_capacity(fv.len());
+        let mut iv = smallvec::SmallVec::<[usize; 4]>::with_capacity(fv.len());
+        for &vi in fv {
+            ov.push(outer_map[vi].expect("facet vertex mapped to outer shell"));
+            iv.push(inner_map[vi].expect("facet vertex mapped to inner shell"));
+        }
+        iv.reverse();
+        let ofi = out.add_face(ov, op_id, Some("outer"));
+        let ifi = out.add_face(iv, op_id, Some("inner"));
+        if let Some(tags) = face_tags {
+            let tag = tags[fi].as_str();
+            if !tag.is_empty() {
+                out.faces[ofi].add_tag(tag);
+                out.faces[ifi].add_tag(tag);
+            }
+        }
+    }
+
+    for (u, v) in boundary_edges {
+        let ou = outer_map[u].expect("boundary vertex mapped to outer shell");
+        let ov = outer_map[v].expect("boundary vertex mapped to outer shell");
+        let iu = inner_map[u].expect("boundary vertex mapped to inner shell");
+        let iv = inner_map[v].expect("boundary vertex mapped to inner shell");
+        out.add_face(smallvec::smallvec![ov, ou, iu, iv], op_id, Some("rim"));
+    }
+
+    if out.signed_volume() < 0.0 {
+        for f in &mut out.faces {
+            f.verts.reverse();
+        }
+    }
+    Ok(out)
 }
