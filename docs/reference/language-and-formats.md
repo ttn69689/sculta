@@ -1,6 +1,6 @@
 # Language, units, and formats reference
 
-Authoritative specification for Sculta's two modeling dialects, semantic selectors, progressive topic extensions, unit system, and import/export formats (`v0.4.7`). For the exact live compiled prompt text, run `sculta spec` or `npx sculta-3d spec`.
+Authoritative specification for Sculta's two modeling dialects, semantic selectors, progressive topic extensions, unit system, and import/export formats (`v0.4.8`). For the exact live compiled prompt text, run `sculta spec` or `npx sculta-3d spec`.
 
 ## Coordinate system and evaluation rules
 
@@ -10,6 +10,7 @@ Authoritative specification for Sculta's two modeling dialects, semantic selecto
 - **Variables & scope**: Scalar variables persist across stateful `eval` calls (such as MCP sessions) and roll back with `tx`. Mesh variables prefixed with `_` (for example `_tmp = ...`) stay local to the script and do not pollute `scene.parts` or `scene: true` exports. Use `del("name")` to delete a named part from `scene.parts`.
 - **Comments** start with `#` and run to the end of the line in both dialects. Put one on its own line or after a statement such as `base = box(4, 2, 0.4)  # plate`. Sculta-Pipe keeps a quoted `#` as text, uses `//` for floor division and rejects `/* */` comments.
 - **Undo and rollback** apply to the session. A successful edit creates one undo step for the entire `eval_script` call. Read-only queries and checkpoints leave the undo stack unchanged. If a statement fails or violates strict invariants, Sculta restores the previous geometry, scalar variables, units and history. To return to a point within a script, use `checkpoint("x")` before editing and `rollback("x")` to restore it. In Compact, use `ckpt x` and `rb x`.
+- **Error fixes**: When a `Sculta-Pipe` script fails, the error ends with `; fix: <corrected line>`. Several fixed lines appear as `; fix line N: ...`, and an error that still remains further down appears as `; next: ...`. Fixes cover common foreign idioms, such as method chaining (`box(...).cut(...)`), mesh `+`/`-`, OpenSCAD `cube`/`difference`/`$fn`/`center=true`/vector arguments, `fillet`/`chamfer`, named colours, and misspelt names or keywords. A fix is shown only if the patched script evaluates past that line on a sandboxed scratch copy of the scene (with filesystem imports disabled), so the grammar is unchanged and working scripts behave as before. When nothing verifies, the error may end with `; hint: ...` instead.
 
 ## Dialects
 
@@ -40,7 +41,7 @@ A zero result is always `0`, never `-0`, and a result that is not finite is an e
 Pass one input to `len` or `sum`, either by position or with the keyword `xs=` or `list=`.
 For example, `p = box(len([1,2,3]), sum([1,2,3]), len("abcd"))` builds a 3 × 6 × 4 box.
 
-`sin`, `cos`, `atan2` and `pow` come from the platform maths library and can differ in the last bit between native and WASM.
+`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, and `pow` come from the platform maths library and can differ in the last bit (1 ULP) between native and WASM builds.
 `floor`, `ceil`, `round` and `%` of such a value can therefore differ between the two when it sits exactly on a boundary, as in any language that uses the platform library.
 `rand` takes whole numbers so that passing such a value straight in fails with an error on at least one of the two instead of moving a part; a whole number computed from it, for example with `round` or a subtraction, can still differ.
 `rand` is SplitMix64 over the IEEE-754 bits of both arguments, with `-0` taken as `0`: `(mix(bits(i) ^ mix(bits(seed))) >> 11) / 2^53`.
@@ -72,6 +73,12 @@ apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in ra
 | `sweep` | `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` | Parallel-transport 3D rail sweep with optional taper and twist. |
 | `text3d` | `text3d("TEXT", height=0.5, depth=0.1)` | Watertight 3D extruded vector text (`size=` alias; uppercase-only built-in font). |
 
+> **Hollow `revolve()` bowl profile:** an open profile automatically caps to the `r = 0` axis, which fills the center. To build a hollow stadium bowl or open ring, trace both the outer and inner wall and repeat the starting `(r, z)` point to close the 2D loop:
+> ```text
+> bowl = revolve([(18, 0), (26, 0), (30, 8), (28, 8), (24, 1.5), (18, 1.5), (18, 0)], segs=48)
+> assert section_loops(bowl, 4.0) == 2   # open interior cavity (genus 1)
+> ```
+
 ## Core `Sculta-Pipe` operators and queries
 
 | Category | Operators |
@@ -79,11 +86,11 @@ apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in ra
 | Booleans & smooth SDF | `add(b, at=)`, `cut(b, at=)`, `intersect(b)` (`at` accepts `(x,y,z)` or `[(x,y,z), ...]`); `smooth_add(b, r)` (`sadd`), `smooth_cut(b, r)` (`scut`), `smooth_intersect(b, r)` (`sintersect`) for C¹ smooth-filleted booleans |
 | 2D sketch & 2D booleans | `rect2d(w, h, at=, r=, segs=)`, `circle2d(r, at=, segs=)`, `ellipse2d(rx, ry, at=, segs=)`, `slot2d(length, width, at=, segs=)`, `regpoly2d(n, r, at=, rot=)`; pipeable/functional `fillet2d(r, segs=)`, `chamfer2d(d)`, `offset2d(d, join="miter"\|"round", segs=)`, `union2d(b)`, `cut2d(b)`, `intersect2d(b)` → `extrude2d(z0, z1)` |
 | Patterns and symmetry | `mirror(x\|y\|z)`, `array(n, step)` / `pattern_linear(n, step)`, `radial(n, r=, axis=z)` / `pattern_radial(n, r=, axis=z)` |
-| Topology modifiers & repair | `shell(t, open_top=true)`, `subsurf(levels=1, crease=false)`, `bevel(edges, w, segs=1)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)`, `grid_on(faces, du=, dv=, w=0.05, d=0.1, origin=(0,0,0), offset=1.0)`, `repair(weld_tol=0.0, fill_holes=true, fix_winding=true)` |
+| Topology modifiers & repair | `shell(t, open_top=true)`, `subsurf(levels=1, crease=false)`, `bevel(edges, w, segs=1, shape=0.5)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)`, `grid_on(faces, du=, dv=, w=0.05, d=0.1, origin=(0,0,0), offset=1.0)`, `repair(weld_tol=0.0, fill_holes=true, fix_winding=true)` |
 | Transforms and placement | `move(x, y, z)`, `rot(rx, ry, rz)`, `scale(sx, sy, sz)`, `align(x\|y\|z, min\|center\|max, val)`, `on(base, gap=0)`, `align_z0(z)` |
 | Materials | `mat(name, color=(r, g, b[, a]), metallic=0.0, roughness=0.5, alpha=1.0, emissive=(r, g, b), emissive_strength=1.0, transmission=0.0, ior=1.5, double_sided=false, faces=)`, `color(r, g, b[, a], alpha=)` (display sRGB converted to linear RGB in glTF `.glb` export) |
 | Export pivots & smoothing | `pivot("origin"\|"center"\|"base")` and `smooth(50)` / `flat()` as bare statements set scene export defaults (parts are auto-smoothed at 35 degrees otherwise); `part \| pivot("base")` or `part \| pivot((x, y, z))` sets one part's glTF node origin |
-| Queries, contracts, state & units | `assert <expr> [, "msg"]` (`== != < <= > >=`; rolls back on failure), `clearance(a, b)`, `swing_clear(moving, obstacle, origin=, axis=, deg=, steps=24, tol=0)`, `slide_clear(moving, obstacle, dir=, dist=, steps=24, tol=0)`, `grounded(part, z=0, tol=1e-4)`, `connected([part], tol=1e-4)`, `section(part, z\|[z,...])` (also accepts `range(start, stop, step)` and emits a `sections` array in `--json`), `section_loops(part, z)`, `section_area(part, z)`, `volume(part)`, `size_x/y/z(part)`, `units("m\|cm\|mm\|um\|in\|ft")`, `checkpoint(tag)`, `rollback(tag)`, `undo()`, `del(name)` |
+| Queries, contracts, state & units | `assert <expr> [, "msg"]` (`== != < <= > >=`; rolls back on failure), `clearance(a, b)`, `swing_clear(moving, obstacle, origin=, axis=, deg=, steps=24, tol=0)`, `slide_clear(moving, obstacle, dir=, dist=, steps=24, tol=0)`, `grounded(part, z=0, tol=1e-4)`, `connected([part], tol=1e-4)`, `section(part, z\|[z,...])` (also accepts `range(start, stop, step)` and emits a `sections` array in `--json`), `section_loops(part, z)`, `section_area(part, z)`, `volume(part)`, `size_x/y/z(part)`, `units("m\|cm\|mm\|um\|in\|ft")`, `chord_tol(d)`, `checkpoint(tag)`, `rollback(tag)`, `undo()`, `del(name)` |
 
 > **`on(base, gap=0)` is a Z-only, absolute placement.** It sets the part's lowest point to `base`'s highest point plus `gap`, and leaves the part's own X/Y untouched — it does **not** centre the part on `base`. Chain `| move(x, y, 0)` afterwards to offset or centre it. Because the placement is absolute, a part authored at `z=100` and one authored at `z=-100` land in the same place.
 
@@ -135,7 +142,7 @@ Query via `sculta spec --topic <name>`, `npx sculta-3d spec --topic <name>`, `GE
 
 | Topic | Aliases | Exposed operators / behavior |
 | --- | --- | --- |
-| `deform` | `deform` | `solidify(t, offset=-1.0, open_top=false)`, `deform("bend"\|"twist"\|"taper", axis=, angle=, factor=, subdivs=)`, `deform("curve", path=, axis=)`, `deform("lattice", corners=[8 Vec3 points in (x,y,z) bit order])`, `smooth_add`/`smooth_cut`/`smooth_intersect` |
+| `deform` | `deform` | `solidify(t, offset=-1.0, open_top=false)`, `deform("bend"\|"twist"\|"taper", axis=, angle=, factor=, subdivs=)`, `deform("curve", path=, axis=, subdivs=)`, `deform("lattice", corners=[8 Vec3 points in (x,y,z) bit order])`, `smooth_add`/`smooth_cut`/`smooth_intersect` |
 | `curves` | `curves` | `rect2d`/`circle2d`/`ellipse2d`/`slot2d`/`regpoly2d`, `fillet2d`/`chamfer2d`/`offset2d`, `union2d`/`cut2d`/`intersect2d`, `bezier([(x,y,z), ...], segs=24)`, `nurbs([(x,y,z), ...], degree=3, segs=32, weights=)`, `extrude2d(profile_or_region, z0, z1, holes=...)`, `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` |
 | `uv` | `uv`, `normals` | `smooth(angle=35, weighted=true)`, `flat()`, `unwrap(angle=45, margin=0.01)`, `decimate(ratio=0.5, faces=)` |
 | `remesh` | `remesh` | `repair(weld_tol=0.0, fill_holes=true, fix_winding=true)`, `remesh(voxel_size=0.0)` (`0` = auto `diag/28`), `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)`, `load("path.glb\|obj\|stl", yup=)` |
@@ -174,7 +181,7 @@ Import and export support are tracked separately below for core Sculta (`sculta`
 | --- | --- | --- | --- | --- | --- |
 | Binary glTF 2.0 | `.glb` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Scaled to meters (`meters_per_unit()`) on export; converted back to scene unit on import | Y-up ↔ Z-up conversion, PBR material factors, optional `TEXCOORD_0` UVs generated via `unwrap()`; supports multi-node `--scene` / `scene: true`. See the round-trip matrix below. |
 | JSON glTF 2.0 | `.gltf` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Scaled to meters (`meters_per_unit()`) on export; converted back to scene unit on import | Self-contained base64 data-URI export; imports embedded `data:` URIs and relative external `.bin`/image files with full multi-node hierarchy & PBR parity with `.glb`. |
-| Wavefront OBJ | `.obj` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Raw model units (format has no unit field) | Z-up by default (`# up: Z` written on export; auto-detects `# up: Y` / `# up: Z`; pass `load("f.obj", yup=true)`, `inspect --yup`, or `convert --from-up y --to-up y` for Y-up OBJs from Blender/Maya/three.js). Polygons/triangles (`v`, `f`, `o`/`g` multi-part); supports multi-object `o <name>` `--scene` / `scene: true`. |
+| Wavefront OBJ | `.obj` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Raw model units (format has no unit field) | Z-up by default (`# up: Z` written on export; auto-detects `# up: Y` / `# up: Z`; pass `load("f.obj", yup=true)`, `inspect --yup`, or `convert --from-up y --to-up y` for Y-up OBJs from Blender/Maya/three.js). Polygons/triangles (`v`, `vt`, `vn`, `f`, `o`/`g` multi-part; writes corner normals `vn` honoring `smooth()`/`flat()` and optional `vt` UVs); supports multi-object `o <name>` `--scene` / `scene: true`. |
 | Binary / ASCII STL | `.stl` | Yes (`load()`, `inspect`, `convert`) | Yes (binary default; `--ascii` supported) | Raw model units (format has no unit field) | Triangulated mesh; supports combined `--scene` / `scene: true`. |
 | 3D Manufacturing Format | `.3mf` | Yes (`load()`, `inspect`, `convert`) | Yes (`--out`, `--scene`, `convert`) | Reads and declares `model/@unit` (defaults to mm on import per 3MF spec) | Pure-Rust OPC ZIP (Store + DEFLATE) reader/writer supporting multi-object builds, component transforms, and `<basematerials>`/`<colorgroup>` colors. |
 | Stanford PLY | `.ply` | Yes (`load()`, `inspect`, `convert`) | Yes (binary LE default; `--ascii` supported) | Raw model units (format has no unit field) | Imports ASCII, binary little-endian, and binary big-endian PLY with polygon faces and optional vertex/face colors; exports compact binary LE or ASCII PLY. |

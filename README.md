@@ -97,11 +97,12 @@ Add Sculta's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **900 `o
   "mcpServers": {
     "sculta": {
       "command": "npx",
-      "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
+      "args": ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "/path/to/project"]
     }
   }
 }
 ```
+> `--root` (repeatable, or `SCULTA_MCP_ROOT`) confines `eval.out`, `export`, and `load()` to your project folder — recommended whenever an agent reads untrusted content.
 
 Or invoke directly from any shell-capable agent:
 ```bash

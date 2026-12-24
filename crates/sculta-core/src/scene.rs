@@ -1,6 +1,7 @@
 //! Transactional multi-part modeling scene with O(1) copy-on-write snapshots,
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
+use crate::sorting::SharedSort as _;
 use crate::boolean::{
     boolean_op_certified, tool_nudge_warning, with_tool_nudge_report, BoolOp, OverlapCheck,
     ToolNudge, BOOLEAN_APPROXIMATE_CODE,
@@ -15,6 +16,7 @@ use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
 use crate::math::{Aabb, Vec3};
 use crate::mesh::{Pivot, PolyMesh};
+use crate::op_cache::{OpCache, OpKey, OpKeyBuilder, PartVerdict};
 use crate::ops;
 use crate::primitives;
 use crate::selector::{EdgeSelector, FaceSelector};
@@ -22,7 +24,7 @@ use crate::units::Unit;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
 
 /// What to do about overlapping shells. Only `mirror`, `array` and `radial` take `union=`.
@@ -47,16 +49,42 @@ pub enum SceneError {
     InvariantViolation { part: String, reason: String },
 }
 
+/// Result mesh, certificates and `(overlap, self_ix)` verdicts of an operation.
+#[doc(hidden)]
+pub type OpResult = (
+    PolyMesh,
+    Option<(bool, bool)>,
+    (Option<OverlapCheck>, Option<OverlapCheck>),
+);
+
+/// See [`Scene::op_mark`].
+#[doc(hidden)]
+pub struct OpMark {
+    op_counter: u32,
+    notes: usize,
+    warnings: usize,
+}
+
 #[derive(Debug)]
 struct CachedPart {
     mesh: Arc<PolyMesh>,
     inv: MeshInvariants,
     certs: (bool, bool),
+    checks: Arc<PartChecks>,
+    /// Cache key of the mesh, when the scene has an operation cache.
+    content: Option<u128>,
+}
+
+/// Results derived from a part's mesh the first time they are needed.
+#[derive(Debug, Default)]
+pub(crate) struct PartChecks {
     overlap: OnceLock<OverlapCheck>,
     self_ix: OnceLock<OverlapCheck>,
     sealed_cavities: OnceLock<usize>,
     features: OnceLock<MeshFeatures>,
     bad_edges: OnceLock<Option<String>>,
+    /// Certificates of the stored mesh, for a later part with the same content.
+    mesh_certs: OnceLock<(Option<u128>, Option<u128>)>,
 }
 
 impl CachedPart {
@@ -67,32 +95,28 @@ impl CachedPart {
         overlap: Option<OverlapCheck>,
         self_ix: Option<OverlapCheck>,
     ) -> Self {
-        let overlap_cell = OnceLock::new();
+        let checks = PartChecks::default();
         if let Some(ov) = overlap {
-            let _ = overlap_cell.set(ov);
+            let _ = checks.overlap.set(ov);
         }
-        let self_ix_cell = OnceLock::new();
         if let Some(si) = self_ix {
-            let _ = self_ix_cell.set(si);
+            let _ = checks.self_ix.set(si);
         }
         Self {
             mesh,
             inv,
             certs,
-            overlap: overlap_cell,
-            self_ix: self_ix_cell,
-            sealed_cavities: OnceLock::new(),
-            features: OnceLock::new(),
-            bad_edges: OnceLock::new(),
+            checks: Arc::new(checks),
+            content: None,
         }
     }
 
     fn features(&self) -> &MeshFeatures {
-        self.features.get_or_init(|| extract_features(&self.mesh))
+        self.checks.features.get_or_init(|| extract_features(&self.mesh))
     }
 
     fn overlap_check(&self) -> OverlapCheck {
-        *self.overlap.get_or_init(|| {
+        *self.checks.overlap.get_or_init(|| {
             if self.inv.components > 1 {
                 crate::boolean::check_overlapping_components(&self.mesh)
             } else {
@@ -103,12 +127,13 @@ impl CachedPart {
 
     fn sealed_cavities(&self) -> usize {
         *self
+            .checks
             .sealed_cavities
             .get_or_init(|| crate::boolean::count_sealed_cavities(&self.mesh))
     }
 
     fn self_ix_check(&self) -> OverlapCheck {
-        *self.self_ix.get_or_init(|| {
+        *self.checks.self_ix.get_or_init(|| {
             crate::boolean::check_self_intersections(
                 &self.mesh,
                 crate::boolean::SELF_INTERSECTION_BUDGET,
@@ -132,6 +157,7 @@ struct ContactMesh<'a> {
     source: &'a PolyMesh,
     transform: Option<Trs>,
     bounds: Aabb,
+    content: Option<u128>,
     transformed: std::cell::OnceCell<PolyMesh>,
 }
 
@@ -144,6 +170,49 @@ impl ContactMesh<'_> {
             None => self.source,
         }
     }
+}
+
+/// Scene camera exported as a glTF 2.0 perspective camera node (#472).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneCamera {
+    pub name: String,
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub fov_deg: f64,
+    pub znear: f64,
+    pub zfar: Option<f64>,
+}
+
+/// Kind of punctual light exported via glTF `KHR_lights_punctual` (#472).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneLightKind {
+    Directional,
+    Point,
+    Spot,
+}
+
+impl SceneLightKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Directional => "directional",
+            Self::Point => "point",
+            Self::Spot => "spot",
+        }
+    }
+}
+
+/// Scene light exported via glTF 2.0 `KHR_lights_punctual` (#472).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneLight {
+    pub name: String,
+    pub kind: SceneLightKind,
+    pub color: [f64; 3],
+    pub intensity: f64,
+    pub pos: Vec3,
+    pub target: Vec3,
+    pub inner_cone_deg: f64,
+    pub outer_cone_deg: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +229,8 @@ struct SceneSnapshot {
     op_counter: u32,
     unit: Unit,
     export_settings: ExportSettings,
+    cameras: Vec<SceneCamera>,
+    lights: Vec<SceneLight>,
     /// Monotonic checkpoint save order (0 for undo/tx snapshots; >0 for saved checkpoints).
     saved_seq: u64,
 }
@@ -190,6 +261,17 @@ pub struct SectionObservation {
     pub report: crate::spatial::SectionReport,
 }
 
+/// Achieved radial chord deviation for one circular feature when `chord_tol` is set (#880).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChordFeatureReport {
+    pub part: String,
+    pub kind: String,
+    pub radius: f64,
+    pub target_tol: f64,
+    pub achieved_dev: f64,
+    pub met: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
     pub ok: bool,
@@ -203,6 +285,9 @@ pub struct Observation {
     /// Structured cross-section reports recorded during this evaluation (omitted from JSON when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<SectionObservation>,
+    /// Achieved per-feature radial chord deviation bounds when a chord error budget is active (#880).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chord_features: Vec<ChordFeatureReport>,
     pub text: String,
 }
 
@@ -216,6 +301,10 @@ struct SceneMeta {
     fs_import_roots: Option<Box<[std::path::PathBuf]>>,
     script_dir: Option<std::path::PathBuf>,
     section_reports: Vec<SectionObservation>,
+    chord_tol: Option<f64>,
+    chord_cap_exceeded: bool,
+    cameras: Vec<SceneCamera>,
+    lights: Vec<SceneLight>,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +336,7 @@ pub struct Scene {
     pub eval_warnings: Vec<String>,
     /// Persistent seam-wrinkle hints recorded by uncreased `subsurf()` for `lint()` (#764).
     pub subsurf_seam_warnings: Vec<String>,
+    op_cache: Option<Arc<Mutex<OpCache>>>,
 }
 
 impl Default for Scene {
@@ -283,13 +373,97 @@ impl Scene {
             boolean_approximate: false,
             allow_fs_import: true,
             fs_import_root: None,
-            max_faces_per_part: 200_000,
+            max_faces_per_part: crate::import::max_import_faces(),
             max_statements: 4_096,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
             subsurf_seam_warnings: Vec::new(),
+            op_cache: None,
         }
+    }
+
+    /// Active geometric chord error budget (in model units) for circular features, if any (#880).
+    pub fn chord_tol(&self) -> Option<f64> {
+        self.meta.chord_tol
+    }
+
+    /// Set or clear the geometric chord error budget (in model units) for circular features (#880).
+    pub fn set_chord_tol(&mut self, tol: Option<f64>) {
+        self.meta.chord_tol = tol;
+        self.meta.chord_cap_exceeded = false;
+    }
+
+    /// Record that a circular primitive hit the hard segment cap while attempting to satisfy `chord_tol`.
+    pub fn record_chord_cap_exceeded(&mut self, msg: String) {
+        self.meta.chord_cap_exceeded = true;
+        self.push_warning(msg);
+    }
+
+    /// Measure achieved radial chord deviation `R - min_edge_midpoint_radius` on every cylindrical
+    /// feature across all live parts when `chord_tol` is active.
+    fn compute_chord_feature_reports(&self) -> Vec<ChordFeatureReport> {
+        let Some(tol) = self.meta.chord_tol else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (name, cached) in &self.parts {
+            let mesh = cached.mesh.as_ref();
+            if mesh.surfaces.is_empty() || mesh.faces.is_empty() {
+                continue;
+            }
+            let diag = mesh.aabb().size().len().max(1e-9);
+            let merge_tol = (1e-4 * diag).max(1e-7);
+            let groups = crate::features::group_cylinder_faces(mesh, &|_| true, merge_tol);
+            for crate::features::CylinderFaces { surf, same_sense, faces } in groups {
+                let crate::analytic::AnalyticSurface::Cylinder {
+                    origin,
+                    axis,
+                    radius,
+                    ..
+                } = surf
+                else {
+                    continue;
+                };
+                let u = axis.normalized();
+                let mut inner_r = radius;
+                let mut found_edge = false;
+                for &fi in &faces {
+                    let fv = &mesh.faces[fi].verts;
+                    for i in 0..fv.len() {
+                        let p0 = mesh.verts[fv[i]];
+                        let p1 = mesh.verts[fv[(i + 1) % fv.len()]];
+                        if (p1.dot(u) - p0.dot(u)).abs() <= 1e-4 * diag {
+                            let mid = (p0 + p1) * 0.5;
+                            let d = mid - origin;
+                            let mr = (d - u * d.dot(u)).len();
+                            if mr > 1e-9 && mr < inner_r {
+                                inner_r = mr;
+                                found_edge = true;
+                            }
+                        }
+                    }
+                }
+                if !found_edge {
+                    continue;
+                }
+                let achieved_dev = (radius - inner_r).max(0.0);
+                let met = achieved_dev <= tol + 1e-9;
+                out.push(ChordFeatureReport {
+                    part: name.clone(),
+                    kind: if same_sense {
+                        "shaft".into()
+                    } else {
+                        "bore".into()
+                    },
+                    radius,
+                    target_tol: tol,
+                    achieved_dev,
+                    met,
+                });
+            }
+        }
+        out
     }
 
     /// Monotonic revision counter bumped whenever scene geometry, units, or rollback/undo state mutates.
@@ -556,6 +730,33 @@ impl Scene {
         Ok((text, key, next_dir))
     }
 
+    /// Read raw bytes from either `self.assets` or the sandboxed filesystem gate (`--no-fs` /
+    /// `--root` / `--allow-import-dir`), enforcing `max_import_bytes()` (#465, #471, #386).
+    pub fn read_sandboxed_asset_bytes(&self, path_or_key: &str) -> Result<Vec<u8>, String> {
+        let max_bytes = crate::import::max_import_bytes();
+        if let Some(bytes) = self.assets.get(path_or_key) {
+            if bytes.len() > max_bytes {
+                return Err(format!("asset '{path_or_key}' exceeds max size ({max_bytes} bytes)"));
+            }
+            return Ok(bytes.clone());
+        }
+        let path = self.resolve_import_path(path_or_key)?;
+        use std::io::Read;
+        let file = std::fs::File::open(&path)
+            .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "file '{}' exceeds max size ({max_bytes} bytes)",
+                path.display()
+            ));
+        }
+        Ok(bytes)
+    }
+
     fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
         let target = Path::new(path_or_key);
         if !self.allow_fs_import {
@@ -783,9 +984,17 @@ impl Scene {
     }
 
     // A suppressed sliver leaves no shifted geometry. Keep the normal empty-result checks.
-    fn check_boolean_nudges(&self, part: &str, events: &[ToolNudge]) -> Result<(), SceneError> {
+    fn check_boolean_nudges(
+        &self,
+        part: &str,
+        operand_pair: Option<&str>,
+        events: &[ToolNudge],
+    ) -> Result<(), SceneError> {
         if self.strict_manifold && events.iter().any(|e| e.kind.perturbs_result()) {
-            if let Some(reason) = tool_nudge_warning(events) {
+            if let Some(mut reason) = tool_nudge_warning(events) {
+                if let Some(pair) = operand_pair {
+                    reason.push_str(&format!(" [operands: {pair}]"));
+                }
                 return Err(SceneError::InvariantViolation {
                     part: part.into(),
                     reason,
@@ -803,18 +1012,38 @@ impl Scene {
         part: &str,
         events: &[ToolNudge],
     ) -> Result<(), SceneError> {
-        self.check_boolean_nudges(part, events)?;
-        self.publish_boolean_nudges(context, events);
+        self.accept_boolean_nudges_with_operands(context, part, None, events)
+    }
+
+    /// Like [`Self::accept_boolean_nudges`], also annotating the failing operand pair.
+    #[doc(hidden)]
+    pub fn accept_boolean_nudges_with_operands(
+        &mut self,
+        context: &str,
+        part: &str,
+        operand_pair: Option<&str>,
+        events: &[ToolNudge],
+    ) -> Result<(), SceneError> {
+        self.check_boolean_nudges(part, operand_pair, events)?;
+        self.publish_boolean_nudges(context, operand_pair, events);
         Ok(())
     }
 
-    fn publish_boolean_nudges(&mut self, context: &str, events: &[ToolNudge]) {
+    fn publish_boolean_nudges(
+        &mut self,
+        context: &str,
+        operand_pair: Option<&str>,
+        events: &[ToolNudge],
+    ) {
         if events.is_empty() {
             return;
         }
         if events.iter().any(|e| e.kind.perturbs_result()) {
             self.boolean_approximate = true;
-            if let Some(message) = tool_nudge_warning(events) {
+            if let Some(mut message) = tool_nudge_warning(events) {
+                if let Some(pair) = operand_pair {
+                    message.push_str(&format!(" [operands: {pair}]"));
+                }
                 self.push_warning(format!("{context}: {message}"));
             }
         } else {
@@ -832,10 +1061,21 @@ impl Scene {
         certs: Option<(bool, bool)>,
         events: &[ToolNudge],
     ) -> Result<MeshInvariants, SceneError> {
+        self.set_reported_part_with_operands(target, None, mesh, certs, events)
+    }
+
+    fn set_reported_part_with_operands(
+        &mut self,
+        target: &str,
+        operand_pair: Option<&str>,
+        mesh: PolyMesh,
+        certs: Option<(bool, bool)>,
+        events: &[ToolNudge],
+    ) -> Result<MeshInvariants, SceneError> {
         // Direct Scene calls may have no surrounding transaction.
-        self.check_boolean_nudges(target, events)?;
+        self.check_boolean_nudges(target, operand_pair, events)?;
         let inv = self.set_part_certified(target, mesh, certs)?;
-        self.publish_boolean_nudges(target, events);
+        self.publish_boolean_nudges(target, operand_pair, events);
         Ok(inv)
     }
 
@@ -1079,6 +1319,38 @@ impl Scene {
         crate::render::render_view_png_bytes(&mesh, size, view).map_err(SceneError::OpFailed)
     }
 
+    /// Export a vector PDF 1.4 blueprint of a single part (or last modified part) (#338).
+    pub fn export_blueprint_pdf_with_options(
+        &self,
+        path: &Path,
+        part_opt: Option<&str>,
+        opts: &crate::render::BlueprintOptions,
+    ) -> Result<(), SceneError> {
+        let title = part_opt
+            .or_else(|| self.last_part_name())
+            .unwrap_or("sculta_part");
+        let mesh = self.merged_mesh(part_opt)?;
+        crate::render::write_blueprint_pdf_with_options(&mesh, title, path, self.unit, opts)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Export a vector PDF 1.4 blueprint of ALL named parts in the scene (#338).
+    pub fn export_blueprint_pdf_scene_with_options(
+        &self,
+        path: &Path,
+        opts: &crate::render::BlueprintOptions,
+    ) -> Result<(), SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::write_blueprint_pdf_with_options(
+            &mesh,
+            "sculta_scene",
+            path,
+            self.unit,
+            opts,
+        )
+        .map_err(SceneError::OpFailed)
+    }
+
     pub fn export_blueprint_svg(
         &self,
         path: &Path,
@@ -1173,14 +1445,189 @@ impl Scene {
         }
     }
 
-    // The flag belongs to the scene history. Attaching it to a node would
-    // wrongly imply that we know which individual parts were affected.
+    /// Add a glTF 2.0 scene camera (#472).
+    pub fn add_camera(&mut self, cam: SceneCamera) {
+        self.meta.cameras.push(cam);
+    }
+
+    /// Add a glTF 2.0 `KHR_lights_punctual` scene light (#472).
+    pub fn add_light(&mut self, light: SceneLight) {
+        self.meta.lights.push(light);
+    }
+
+    /// Cameras attached to this scene.
+    pub fn cameras(&self) -> &[SceneCamera] {
+        &self.meta.cameras
+    }
+
+    /// Punctual lights attached to this scene.
+    pub fn lights(&self) -> &[SceneLight] {
+        &self.meta.lights
+    }
+
+    // Attach scene-level provenance (`boolean_approximate`) plus any scripted cameras
+    // and `KHR_lights_punctual` lights (#472) to an exported GLB.
     fn mark_approximate_glb(&self, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
-        if !self.boolean_approximate {
+        if !self.boolean_approximate
+            && self.meta.cameras.is_empty()
+            && self.meta.lights.is_empty()
+        {
             return Ok(bytes);
         }
+        let mpu = self.unit.meters_per_unit();
+        let to_yup = |p: Vec3| -> Vec3 { Vec3::new(p.x, p.z, -p.y) };
+        let look_quat_yup = |pos_zup: Vec3, target_zup: Vec3, up_zup: Vec3| -> [f64; 4] {
+            let p = to_yup(pos_zup);
+            let t = to_yup(target_zup);
+            let mut fwd = t - p;
+            if fwd.len_sq() < 1e-12 {
+                fwd = Vec3::new(0.0, 0.0, -1.0);
+            } else {
+                fwd = fwd.normalized();
+            }
+            // glTF cameras and punctual lights look down local -Z.
+            let z_ax = -fwd;
+            let mut up_v = to_yup(up_zup);
+            if up_v.len_sq() < 1e-12 || up_v.normalized().dot(z_ax).abs() > 0.999 {
+                up_v = if z_ax.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+            } else {
+                up_v = up_v.normalized();
+            }
+            let x_ax = up_v.cross(z_ax).normalized();
+            let y_ax = z_ax.cross(x_ax).normalized();
+            // Convert orthonormal basis columns [x_ax, y_ax, z_ax] to unit quaternion [x, y, z, w].
+            let m00 = x_ax.x;
+            let m01 = y_ax.x;
+            let m02 = z_ax.x;
+            let m10 = x_ax.y;
+            let m11 = y_ax.y;
+            let m12 = z_ax.y;
+            let m20 = x_ax.z;
+            let m21 = y_ax.z;
+            let m22 = z_ax.z;
+            let tr = m00 + m11 + m22;
+            let (qx, qy, qz, qw) = if tr > 0.0 {
+                let s = (tr + 1.0).sqrt() * 2.0;
+                ((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+            } else if m00 > m11 && m00 > m22 {
+                let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+                (0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+            } else if m11 > m22 {
+                let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+                ((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+            } else {
+                let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+                ((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+            };
+            let len = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt().max(1e-12);
+            [qx / len, qy / len, qz / len, qw / len]
+        };
+
         crate::export_opts::patch_glb_json(&bytes, |root| {
-            root["asset"]["extras"]["boolean_approximate"] = serde_json::Value::Bool(true);
+            if self.boolean_approximate {
+                root["asset"]["extras"]["boolean_approximate"] = serde_json::Value::Bool(true);
+            }
+            let mut extra_node_indices: Vec<usize> = Vec::new();
+            if !self.meta.cameras.is_empty() {
+                let cams_arr = root
+                    .as_object_mut()
+                    .and_then(|o| {
+                        o.entry("cameras")
+                            .or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut()
+                    });
+                let mut cam_indices = Vec::new();
+                if let Some(arr) = cams_arr {
+                    for cam in &self.meta.cameras {
+                        let idx = arr.len();
+                        let mut persp = serde_json::json!({
+                            "yfov": cam.fov_deg.to_radians(),
+                            "znear": (cam.znear * mpu).max(1e-4),
+                        });
+                        if let Some(zf) = cam.zfar {
+                            persp["zfar"] = serde_json::json!((zf * mpu).max(0.1));
+                        }
+                        arr.push(serde_json::json!({
+                            "name": cam.name,
+                            "type": "perspective",
+                            "perspective": persp,
+                        }));
+                        cam_indices.push((idx, cam));
+                    }
+                }
+                if let Some(nodes) = root.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+                    for (cam_idx, cam) in cam_indices {
+                        let p = to_yup(cam.eye) * mpu;
+                        let q = look_quat_yup(cam.eye, cam.target, cam.up);
+                        let nidx = nodes.len();
+                        nodes.push(serde_json::json!({
+                            "name": cam.name,
+                            "camera": cam_idx,
+                            "translation": [p.x, p.y, p.z],
+                            "rotation": q,
+                        }));
+                        extra_node_indices.push(nidx);
+                    }
+                }
+            }
+            if !self.meta.lights.is_empty() {
+                let mut light_defs = Vec::with_capacity(self.meta.lights.len());
+                for lt in &self.meta.lights {
+                    let mut entry = serde_json::json!({
+                        "name": lt.name,
+                        "type": lt.kind.as_str(),
+                        "color": lt.color,
+                        "intensity": lt.intensity,
+                    });
+                    if lt.kind == SceneLightKind::Spot {
+                        entry["spot"] = serde_json::json!({
+                            "innerConeAngle": lt.inner_cone_deg.to_radians(),
+                            "outerConeAngle": lt.outer_cone_deg.to_radians(),
+                        });
+                    }
+                    light_defs.push(entry);
+                }
+                if let Some(obj) = root.as_object_mut() {
+                    let exts = obj
+                        .entry("extensions")
+                        .or_insert_with(|| serde_json::json!({}));
+                    exts["KHR_lights_punctual"] = serde_json::json!({ "lights": light_defs });
+                    let used = obj
+                        .entry("extensionsUsed")
+                        .or_insert_with(|| serde_json::json!([]));
+                    if let Some(arr) = used.as_array_mut() {
+                        if !arr.iter().any(|v| v.as_str() == Some("KHR_lights_punctual")) {
+                            arr.push(serde_json::json!("KHR_lights_punctual"));
+                        }
+                    }
+                }
+                if let Some(nodes) = root.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+                    for (lidx, lt) in self.meta.lights.iter().enumerate() {
+                        let p = to_yup(lt.pos) * mpu;
+                        let q = look_quat_yup(lt.pos, lt.target, Vec3::Z);
+                        let nidx = nodes.len();
+                        nodes.push(serde_json::json!({
+                            "name": lt.name,
+                            "translation": [p.x, p.y, p.z],
+                            "rotation": q,
+                            "extensions": { "KHR_lights_punctual": { "light": lidx } },
+                        }));
+                        extra_node_indices.push(nidx);
+                    }
+                }
+            }
+            if !extra_node_indices.is_empty() {
+                if let Some(scene_nodes) = root
+                    .get_mut("scenes")
+                    .and_then(|v| v.get_mut(0))
+                    .and_then(|s| s.get_mut("nodes"))
+                    .and_then(|n| n.as_array_mut())
+                {
+                    for nidx in extra_node_indices {
+                        scene_nodes.push(serde_json::json!(nidx));
+                    }
+                }
+            }
         })
     }
 
@@ -1427,7 +1874,26 @@ impl Scene {
             }
             "obj" => {
                 let meshes = self.collect_scene_meshes()?;
-                let refs: Vec<(&str, &PolyMesh)> = meshes
+                let smoothed: Vec<(String, std::borrow::Cow<'_, PolyMesh>)> = meshes
+                    .into_iter()
+                    .map(|(n, m)| {
+                        let (angle, weighted) =
+                            crate::export_opts::effective_smoothing(&m, &self.export_settings);
+                        let own = (
+                            m.smooth_angle_deg.filter(|a| *a > 0.0),
+                            m.weighted_normals,
+                        );
+                        if own == (angle, weighted) {
+                            (n, m)
+                        } else {
+                            let mut cloned = m.into_owned();
+                            cloned.smooth_angle_deg = angle;
+                            cloned.weighted_normals = weighted;
+                            (n, std::borrow::Cow::Owned(cloned))
+                        }
+                    })
+                    .collect();
+                let refs: Vec<(&str, &PolyMesh)> = smoothed
                     .iter()
                     .map(|(n, m)| (n.as_str(), m.as_ref()))
                     .collect();
@@ -1690,10 +2156,11 @@ impl Scene {
 
     /// Snapshot cached `MeshInvariants` for all named parts without recomputing.
     pub fn invariants_map(&self) -> BTreeMap<String, MeshInvariants> {
-        self.parts
-            .iter()
-            .map(|(name, entry)| (name.clone(), entry.inv.clone()))
-            .collect()
+        let mut map = BTreeMap::new();
+        for (name, entry) in &self.parts {
+            map.insert(name.clone(), entry.inv.clone());
+        }
+        map
     }
 
     fn capture_snapshot(&self) -> SceneSnapshot {
@@ -1710,6 +2177,8 @@ impl Scene {
             op_counter: self.op_counter,
             unit: self.unit,
             export_settings: self.export_settings,
+            cameras: self.meta.cameras.clone(),
+            lights: self.meta.lights.clone(),
             saved_seq: 0,
         }
     }
@@ -1727,6 +2196,8 @@ impl Scene {
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
         self.export_settings = snap.export_settings;
+        self.meta.cameras = snap.cameras;
+        self.meta.lights = snap.lights;
     }
 
     /// Execute `f` inside an isolated transaction: commits on `Ok`, rolls back completely on `Err`.
@@ -2049,7 +2520,7 @@ impl Scene {
         if !Arc::ptr_eq(&cp.mesh, arc) {
             return None;
         }
-        Some((cp.overlap.get().copied(), cp.self_ix.get().copied()))
+        Some((cp.checks.overlap.get().copied(), cp.checks.self_ix.get().copied()))
     }
 
     /// The instance set that already exports a node called `name`: a one-member set is
@@ -2074,7 +2545,7 @@ impl Scene {
         name: impl Into<String>,
         mesh: PolyMesh,
     ) -> Result<MeshInvariants, SceneError> {
-        self.set_part_certified(name, mesh, None)
+        self.set_named_part(name.into(), mesh, None, (None, None))
     }
 
     /// Insert or replace `name` when the caller just produced `mesh` with known `(si_ok, manifold_ok)`
@@ -2086,7 +2557,7 @@ impl Scene {
         mesh: PolyMesh,
         known_certs: Option<(bool, bool)>,
     ) -> Result<MeshInvariants, SceneError> {
-        self.set_part_with_checks(name, mesh, known_certs, (None, None))
+        self.set_named_part(name.into(), mesh, known_certs, (None, None))
     }
 
     /// Like [`set_part_certified`], also seeding cached `(overlap, self_ix)` verdicts carried from
@@ -2095,12 +2566,22 @@ impl Scene {
     pub fn set_part_with_checks(
         &mut self,
         name: impl Into<String>,
+        mesh: PolyMesh,
+        known_certs: Option<(bool, bool)>,
+        known_checks: (Option<OverlapCheck>, Option<OverlapCheck>),
+    ) -> Result<MeshInvariants, SceneError> {
+        self.set_named_part(name.into(), mesh, known_certs, known_checks)
+    }
+
+    // Not generic over the name, so the body is compiled once. Same for the helpers below.
+    fn set_named_part(
+        &mut self,
+        name: String,
         mut mesh: PolyMesh,
         known_certs: Option<(bool, bool)>,
         known_checks: (Option<OverlapCheck>, Option<OverlapCheck>),
     ) -> Result<MeshInvariants, SceneError> {
         self.require_unperturbed_session()?;
-        let name = name.into();
         if let Some(set) = self.instance_set_with_node(&name) {
             return Err(SceneError::OpFailed(format!(
                 "part '{name}' has the name of a node of instance set '{set}'. \
@@ -2114,12 +2595,37 @@ impl Scene {
                 self.max_faces_per_part
             )));
         }
+        let key = self.op_cache.as_ref().and_then(|_| {
+            let mut key = OpKeyBuilder::default();
+            key.mesh(&mesh);
+            key.debug(&(self.strict_manifold, known_certs, known_checks));
+            key.finish(self.op_counter)
+        });
+        if let Some(known) = key.as_ref().and_then(|k| self.lock_op_cache()?.part(k)) {
+            if let Some(&certs) = known.checks.mesh_certs.get() {
+                mesh.copy_certificates(certs);
+            }
+            let inv = known.inv.clone();
+            self.insert_part(
+                name,
+                CachedPart {
+                    mesh: Arc::new(mesh),
+                    inv: known.inv,
+                    certs: known.certs,
+                    checks: known.checks,
+                    content: key.map(|k| k.hash()),
+                },
+            );
+            return Ok(inv);
+        }
+        let mut flipped = false;
         let mut certs_stamped = known_certs.is_none();
         // One fingerprint pass (or zero when `known_certs` is supplied) answers both certificates.
         let (mut si_ok, mut manifold_ok) = known_certs.unwrap_or_else(|| mesh.certificates());
         let mut inv = MeshInvariants::compute_known(&mesh, manifold_ok);
         if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
             mesh.flip_winding();
+            flipped = true;
             certs_stamped = false;
             (si_ok, manifold_ok) = if known_certs.is_some() {
                 (si_ok, manifold_ok)
@@ -2155,22 +2661,103 @@ impl Scene {
             };
             ((si_ok, manifold_ok), (ov, known_checks.1))
         };
+        let mut entry = CachedPart::new(
+            Arc::new(mesh),
+            inv.clone(),
+            final_certs,
+            cached_overlap,
+            cached_self_ix,
+        );
+        // A flipped part no longer has the content its key describes.
+        if let Some(key) = key.filter(|_| !flipped) {
+            entry.content = Some(key.hash());
+            let _ = entry.checks.mesh_certs.set(entry.mesh.raw_certificates());
+            if let Some(mut cache) = self.lock_op_cache() {
+                let verdict = PartVerdict {
+                    inv: inv.clone(),
+                    certs: entry.certs,
+                    checks: Arc::clone(&entry.checks),
+                };
+                cache.put_part(&key, verdict);
+            }
+        }
+        self.insert_part(name, entry);
+        Ok(inv)
+    }
+
+    fn insert_part(&mut self, name: String, entry: CachedPart) {
         if self.parts.contains_key(&name) {
             self.part_order.retain(|part| part != &name);
         }
         self.part_order.push(name.clone());
         self.meta.scalars.remove(&name);
         self.meta.consumed_operands.remove(&name);
-        let entry = Arc::new(CachedPart::new(
-            Arc::new(mesh),
-            inv.clone(),
-            final_certs,
-            cached_overlap,
-            cached_self_ix,
-        ));
-        self.parts.insert(name, entry);
+        self.parts.insert(name, Arc::new(entry));
         self.revision += 1;
-        Ok(inv)
+    }
+
+    /// Reuse the results of expensive operations and checks when a later script repeats them,
+    /// keeping at most about `max_bytes` of meshes. For sessions that evaluate many scripts.
+    #[doc(hidden)]
+    pub fn enable_op_cache(&mut self, max_bytes: usize) {
+        self.op_cache = Some(Arc::new(Mutex::new(OpCache::new(max_bytes))));
+    }
+
+    /// Empty scene that keeps this one's operation cache.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fresh_with_same_cache(&self) -> Self {
+        Self {
+            op_cache: self.op_cache.clone(),
+            ..Self::new()
+        }
+    }
+
+    fn lock_op_cache(&self) -> Option<std::sync::MutexGuard<'_, OpCache>> {
+        self.op_cache.as_ref()?.lock().ok()
+    }
+
+    #[doc(hidden)]
+    pub fn has_op_cache(&self) -> bool {
+        self.op_cache.is_some()
+    }
+
+    /// Finish the key of an operation about to run in this scene.
+    #[doc(hidden)]
+    pub fn op_key(&self, key: OpKeyBuilder) -> Option<OpKey> {
+        key.finish(self.op_counter)
+    }
+
+    /// Replay a stored operation: its mesh, its notes and the operation ids it takes.
+    #[doc(hidden)]
+    pub fn cached_op(&mut self, key: &OpKey) -> Option<OpResult> {
+        let hit = self.lock_op_cache()?.get(key)?;
+        self.op_counter += hit.used;
+        self.query_notes.extend(hit.notes);
+        Some((hit.mesh, hit.certs, hit.checks))
+    }
+
+    /// State to compare with after an operation, to see what it did besides its result.
+    #[doc(hidden)]
+    pub fn op_mark(&self) -> OpMark {
+        OpMark {
+            op_counter: self.op_counter,
+            notes: self.query_notes.len(),
+            warnings: self.eval_warnings.len() + self.subsurf_seam_warnings.len(),
+        }
+    }
+
+    /// Store an operation that raised no warning since `mark`.
+    #[doc(hidden)]
+    pub fn store_op(&self, key: OpKey, mark: &OpMark, res: &OpResult) {
+        if self.eval_warnings.len() + self.subsurf_seam_warnings.len() != mark.warnings {
+            return;
+        }
+        let used = self.op_counter - mark.op_counter;
+        if let Some(mut cache) = self.lock_op_cache() {
+            let notes = self.query_notes.get(mark.notes..).unwrap_or_default();
+            cache.put(key, (&res.0, res.1, res.2), notes, used);
+        }
     }
 
     /// Record that `name` was consumed as a boolean or in-place refinement operand of another part.
@@ -2249,8 +2836,8 @@ impl Scene {
             Arc::new(updated),
             entry.inv.clone(),
             entry.certs,
-            entry.overlap.get().copied(),
-            entry.self_ix.get().copied(),
+            entry.checks.overlap.get().copied(),
+            entry.checks.self_ix.get().copied(),
         );
         self.parts.insert(target, Arc::new(next));
         self.revision += 1;
@@ -2293,12 +2880,10 @@ impl Scene {
     // A rotated instance can have a tighter box than its transformed prototype AABB.
     // Visit its vertices once and share the result across all interested ancestors.
     fn group_transforms(&self) -> BTreeMap<&str, Trs> {
-        let mut frames: BTreeMap<_, _> = self
-            .meta
-            .group_frames
-            .iter()
-            .map(|(path, frame)| (path.as_str(), *frame))
-            .collect();
+        let mut frames = BTreeMap::new();
+        for (path, frame) in self.meta.group_frames.iter() {
+            frames.insert(path.as_str(), *frame);
+        }
         if self.meta.group_pivots.is_empty() {
             return frames;
         }
@@ -2345,7 +2930,10 @@ impl Scene {
     /// Assign a hierarchical slash-separated group path (e.g. `"pavilion/drum"`) to an existing part
     /// or instance set. Used by glTF scene export to build clean parent/child node hierarchies.
     pub fn set_part_group(&mut self, name: &str, group: impl AsRef<str>) -> Result<(), SceneError> {
-        let clean = Self::group_path(group.as_ref());
+        self.set_clean_part_group(name, Self::group_path(group.as_ref()))
+    }
+
+    fn set_clean_part_group(&mut self, name: &str, clean: String) -> Result<(), SceneError> {
         let mut found = false;
         if self.parts.contains_key(name) {
             self.meta.consumed_operands.remove(name);
@@ -2383,12 +2971,21 @@ impl Scene {
     pub fn add_instances(
         &mut self,
         name: impl Into<String>,
+        proto: PolyMesh,
+        transforms: Vec<Trs>,
+        group: Option<String>,
+    ) -> Result<usize, SceneError> {
+        self.add_named_instances(name.into(), proto, transforms, group)
+    }
+
+    fn add_named_instances(
+        &mut self,
+        name: String,
         mut proto: PolyMesh,
         transforms: Vec<Trs>,
         group: Option<String>,
     ) -> Result<usize, SceneError> {
         self.require_unperturbed_session()?;
-        let name = name.into();
         if transforms.is_empty() {
             return Err(SceneError::OpFailed(format!(
                 "inst '{name}' requires at least 1 transform"
@@ -2675,7 +3272,19 @@ impl Scene {
             boolean_op_certified(&a, a_certs, &b, op_kind, Some(other), op)
         })
         .map_err(SceneError::OpFailed)?;
-        let inv = self.set_reported_part(target, res, Some(certs), &events)?;
+        let op_word = match op_kind {
+            BoolOp::Union => "add",
+            BoolOp::Difference => "cut",
+            BoolOp::Intersect => "intersect",
+        };
+        let pair = (!events.is_empty()).then(|| format!("{target} {op_word} {other}"));
+        let inv = self.set_reported_part_with_operands(
+            target,
+            pair.as_deref(),
+            res,
+            Some(certs),
+            &events,
+        )?;
         if !keep_other && target != other {
             self.parts.remove(other);
             self.part_order.retain(|name| name != other);
@@ -2992,7 +3601,7 @@ impl Scene {
                 part_has_issue = true;
                 // Repeated observations of an unchanged part should not sort all its edges again.
                 // Pinched or NaN vertices have no bad edges to diagnose (#829).
-                let diag = entry.bad_edges.get_or_init(|| {
+                let diag = entry.checks.bad_edges.get_or_init(|| {
                     if inv.boundary_edges > 0
                         || inv.non_manifold_edges > 0
                         || !inv.consistent_winding
@@ -3172,6 +3781,17 @@ impl Scene {
         if !diff.is_empty() {
             lines.push(format!("diff: {diff}"));
         }
+        let chord_features = self.compute_chord_feature_reports();
+        let mut chord_ok = !self.meta.chord_cap_exceeded;
+        for cf in &chord_features {
+            if !cf.met {
+                chord_ok = false;
+                warnings.push(format!(
+                    "chord_tol: {} {} (r={:.4}) achieved radial deviation {:.6} > target {:.6}",
+                    cf.part, cf.kind, cf.radius, cf.achieved_dev, cf.target_tol
+                ));
+            }
+        }
         if !warnings.is_empty() {
             lines.push(format!("WARN: {}", warnings.join(" | ")));
         }
@@ -3183,13 +3803,14 @@ impl Scene {
         }
 
         Observation {
-            ok: all_manifold,
+            ok: all_manifold && (!self.strict_manifold || chord_ok),
             boolean_approximate: self.boolean_approximate,
             elapsed_ms,
             parts: invs,
             diff,
             warnings,
             sections: self.meta.section_reports.clone(),
+            chord_features,
             text: lines.join("\n"),
         }
     }
@@ -3261,6 +3882,7 @@ impl Scene {
                 name,
                 &entry.inv,
                 entry.mesh.placement_count,
+                &entry.mesh.intents,
                 || entry.sealed_cavities(),
                 total_objs,
                 opts,
@@ -3297,6 +3919,7 @@ impl Scene {
                     inst_name,
                     &inv,
                     first.mesh.placement_count,
+                    &first.mesh.intents,
                     cavities,
                     total_objs,
                     opts,
@@ -3344,6 +3967,7 @@ impl Scene {
                     min: Vec3::from_array(part.inv.bbox_min),
                     max: Vec3::from_array(part.inv.bbox_max),
                 },
+                content: part.content,
                 transformed: Default::default(),
             });
         }
@@ -3358,11 +3982,12 @@ impl Scene {
                     source: &inst.mesh,
                     transform: (!inst.trs.is_identity()).then_some(inst.trs),
                     bounds: inst.trs.transform_aabb(local),
+                    content: None,
                     transformed: Default::default(),
                 });
             }
         }
-        entries.sort_by(|a, b| {
+        entries.sort_shared_by(|a, b| {
             a.bounds
                 .min
                 .x
@@ -3425,7 +4050,7 @@ impl Scene {
                 }
             }
         }
-        candidate_pairs.sort_by(|&(i1, j1), &(i2, j2)| {
+        candidate_pairs.sort_shared_by(|&(i1, j1), &(i2, j2)| {
             entries[i1]
                 .name
                 .cmp(entries[i2].name)
@@ -3436,12 +4061,23 @@ impl Scene {
         for (ia, ib) in candidate_pairs {
             let a = &entries[ia];
             let b = &entries[ib];
-            let (kind, dist) = classify_contact(
-                a.mesh(),
-                b.mesh(),
-                opts.grazing_ratio,
-                opts.contact_tolerance,
-            );
+            let key = a.content.zip(b.content).map(|(ka, kb)| {
+                let tolerance = opts.contact_tolerance.map(f64::to_bits);
+                (ka, kb, opts.grazing_ratio.to_bits(), tolerance)
+            });
+            let known = key.and_then(|k| self.lock_op_cache()?.contact(&k));
+            let (kind, dist) = known.unwrap_or_else(|| {
+                let found = classify_contact(
+                    a.mesh(),
+                    b.mesh(),
+                    opts.grazing_ratio,
+                    opts.contact_tolerance,
+                );
+                if let Some((k, mut cache)) = key.zip(self.lock_op_cache()) {
+                    cache.put_contact(k, found);
+                }
+                found
+            });
             if kind != ContactKind::Disjoint || opts.report_disjoint {
                 contacts.push(PartContact {
                     a: a.name.into(),
@@ -3451,20 +4087,46 @@ impl Scene {
                 });
             }
             match kind {
-                ContactKind::Intersecting => findings.push(LintFinding {
-                    severity: LintSeverity::Warn,
-                    code: "PART_INTERSECTION".into(),
-                    part: format!("{}<->{}", a.name, b.name),
-                    message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
-                }),
-                ContactKind::NearGap => findings.push(LintFinding {
-                    severity: LintSeverity::Warn,
-                    code: "GRAZING_GAP".into(),
-                    part: format!("{}<->{}", a.name, b.name),
-                    message: format!(
-                        "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
-                    ),
-                }),
+                ContactKind::Intersecting => {
+                    let intended = a.source.intents.contains("seated")
+                        || b.source.intents.contains("seated");
+                    if intended {
+                        findings.push(LintFinding {
+                            severity: LintSeverity::Info,
+                            code: "PART_INTERSECTION".into(),
+                            part: format!("{}<->{}", a.name, b.name),
+                            message: "parts volumetrically interpenetrate (intended: seated)".into(),
+                        });
+                    } else {
+                        findings.push(LintFinding {
+                            severity: LintSeverity::Warn,
+                            code: "PART_INTERSECTION".into(),
+                            part: format!("{}<->{}", a.name, b.name),
+                            message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
+                        });
+                    }
+                }
+                ContactKind::NearGap => {
+                    let intended = a.source.intents.contains("reveal")
+                        || b.source.intents.contains("reveal");
+                    if intended {
+                        findings.push(LintFinding {
+                            severity: LintSeverity::Info,
+                            code: "GRAZING_GAP".into(),
+                            part: format!("{}<->{}", a.name, b.name),
+                            message: format!("micro-gap (min_dist={dist:.5}; intended: reveal)"),
+                        });
+                    } else {
+                        findings.push(LintFinding {
+                            severity: LintSeverity::Warn,
+                            code: "GRAZING_GAP".into(),
+                            part: format!("{}<->{}", a.name, b.name),
+                            message: format!(
+                                "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
+                            ),
+                        });
+                    }
+                }
                 ContactKind::FlushContact | ContactKind::Disjoint => {}
             }
         }
@@ -3483,8 +4145,11 @@ impl Scene {
             });
         }
 
+        let clean = !findings
+            .iter()
+            .any(|f| f.severity == LintSeverity::Warn || !f.message.contains("intended:"));
         LintReport {
-            clean: findings.is_empty(),
+            clean,
             findings,
             contacts,
         }
@@ -3525,8 +4190,8 @@ mod tests {
         s.strict_manifold = true;
         s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
         let entry_ptr = Arc::clone(s.parts.get("a").unwrap());
-        assert_eq!(entry_ptr.overlap.get(), Some(&OverlapCheck::Clear));
-        assert_eq!(entry_ptr.self_ix.get(), Some(&OverlapCheck::Clear));
+        assert_eq!(entry_ptr.checks.overlap.get(), Some(&OverlapCheck::Clear));
+        assert_eq!(entry_ptr.checks.self_ix.get(), Some(&OverlapCheck::Clear));
 
         s.checkpoint("v1");
         s.add_box("a", 4.0, 4.0, 4.0, Vec3::ZERO).unwrap();
@@ -3574,7 +4239,7 @@ mod tests {
             obs.warnings
         );
         assert_eq!(
-            s2.parts.get("bad").unwrap().self_ix.get(),
+            s2.parts.get("bad").unwrap().checks.self_ix.get(),
             Some(&OverlapCheck::Overlap),
             "self_ix result should be cached after observe()"
         );
