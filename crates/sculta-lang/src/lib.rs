@@ -160,8 +160,7 @@ fn eval_script_core(
 ) -> Result<Observation, LangError> {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
-    let prev = scene.invariants_map();
-    scene.with_transaction(|sc| {
+    let (_, prev) = scene.with_transaction_observe(|sc| {
         if let Some(unit) = unit {
             sc.unit = unit;
         }
@@ -192,7 +191,7 @@ fn eval_script_core(
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     #[cfg(target_arch = "wasm32")]
     let ms = 0.0;
-    let obs = scene.observe(ms, Some(&prev));
+    let obs = scene.observe_with_pre_snapshot(ms, &prev);
     scene.take_notes();
     scene.take_warnings();
     Ok(obs)
